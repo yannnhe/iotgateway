@@ -1,0 +1,33 @@
+# CLion / JetBrains
+.idea/
+*.iml
+
+# CMake / Ninja build outputs
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+Testing/
+
+# Example files
+example/
+
+# Firmware build artifacts
+*.elf
+*.map
+*.hex
+*.bin
+*.obj
+*.o
+*.d
+*.su
+*.lst
+
+# OS files
+Thumbs.db
+.DS_Store
