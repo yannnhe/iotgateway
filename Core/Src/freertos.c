@@ -25,6 +25,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "modbus.h"
+#include "ESPLink.h"
+#include "flash.h"
 
 /* USER CODE END Includes */
 
@@ -88,7 +91,9 @@ return 0;
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-
+  if (!ESPLink_Init(0U)) Error_Handler();
+  if (!Flash_OutboxInit(ESPLink_GetBootId())) Error_Handler();
+  Modbus_Init();
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -112,7 +117,9 @@ void MX_FREERTOS_Init(void) {
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+  if (xTaskCreate(Modbus, "SensorTask", 512U, NULL, (UBaseType_t)(osPriorityNormal + 1), NULL) != pdPASS)Error_Handler();
+  if (xTaskCreate(Flash_OutboxTask, "FlashOutbox", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
+  if (xTaskCreate(ESPLink_Task, "ESPLink", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */

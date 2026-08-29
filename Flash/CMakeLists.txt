@@ -1,4 +1,5 @@
 add_library(flash_driver STATIC
+    flash.c
     spi_flash.c
 )
 
@@ -10,4 +11,5 @@ target_include_directories(flash_driver
 target_link_libraries(flash_driver
     PUBLIC
         stm32cubemx
+        esp_link
 )
