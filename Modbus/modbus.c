@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
 
 #include "main.h"
 #include "flash.h"
@@ -12,9 +13,12 @@
 #define MODBUS_FUNCTION_READ_HOLDING_REGISTERS   0x03U
 #define MODBUS_RESPONSE_TIMEOUT_MS               100U
 #define MODBUS_LED_PULSE_MS                      30U       // 该时间不能太长！！！
-#define MODBUS_POLL_INTERVAL_MS                  1000U
+#define MODBUS_POLL_INTERVAL_MS                  800U
 #define MODBUS_MAX_REGISTERS                     8U
 #define MODBUS_RX_BUFFER_SIZE                    32U
+
+#define MODBUS_DEBUG_MESSAGE_SIZE                256U
+#define MODBUS_DEBUG_UART_TIMEOUT_MS             100U
 
 typedef enum
 {
@@ -44,6 +48,7 @@ static ModbusDevice_t s_devices[] = {
 static uint8_t s_rx_buffer[MODBUS_RX_BUFFER_SIZE];
 static volatile uint16_t s_rx_length;
 static volatile bool s_uart_error;
+static volatile uint32_t s_uart_error_code;
 static TaskHandle_t s_sensor_task_handle;
 static uint32_t s_sequence;
 static SensorData_t s_latest_data;
@@ -56,6 +61,10 @@ static void Modbus_SetTransmitMode(void);
 static void Modbus_SetReceiveMode(void);
 static void Modbus_PulseLed(uint16_t pin);
 static void Modbus_IndicateDeviceResult(uint16_t success_led_pin, bool success);
+#if MODBUS_DIAGNOSTIC_UART_ENABLED
+static const char *Modbus_StatusText(ModbusStatus_t status);
+static void Modbus_DebugReport(const ModbusDevice_t *device, ModbusStatus_t status);
+#endif
 
 void Modbus_Init(void)
 {
@@ -98,6 +107,11 @@ void Modbus(void *argument)
             s_latest_data.valid_mask |= SENSOR_VALID_TEMP_HUMI;
         }
         else s_devices[0].consecutive_errors++;
+
+        #if MODBUS_DIAGNOSTIC_UART_ENABLED
+            Modbus_DebugReport(&s_devices[0], device1_status);
+        #endif
+
         Modbus_IndicateDeviceResult(LED_Data_Pin, device1_status == MODBUS_STATUS_OK);
 
         memset(registers, 0, sizeof(registers));
@@ -109,6 +123,11 @@ void Modbus(void *argument)
             s_latest_data.valid_mask |= SENSOR_VALID_LIGHT;
         }
         else s_devices[1].consecutive_errors++;
+
+        #if MODBUS_DIAGNOSTIC_UART_ENABLED
+            Modbus_DebugReport(&s_devices[1], device2_status);
+        #endif
+
         Modbus_IndicateDeviceResult(LED_Network_Pin, device2_status == MODBUS_STATUS_OK);
 
         (void)xQueueOverwrite(sensor_data_queue, &s_latest_data);
@@ -149,6 +168,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
   if ((huart == &huart2) && (s_sensor_task_handle != NULL))
   {
       s_uart_error = true;
+      s_uart_error_code = huart->ErrorCode;
       vTaskNotifyGiveFromISR(s_sensor_task_handle, &higher_priority_task_woken);
       portYIELD_FROM_ISR(higher_priority_task_woken);
   }
@@ -199,6 +219,7 @@ static ModbusStatus_t Modbus_ReadHoldingRegisters(const ModbusDevice_t *device, 
     (void)ulTaskNotifyTake(pdTRUE, 0U);
     s_rx_length = 0U;
     s_uart_error = false;
+    s_uart_error_code = HAL_UART_ERROR_NONE;
 
     Modbus_SetTransmitMode();
     if (HAL_UART_Transmit(&huart2, request, sizeof(request),
@@ -291,3 +312,88 @@ static void Modbus_IndicateDeviceResult(uint16_t success_led_pin, bool success)
 {
     Modbus_PulseLed(success ? success_led_pin : LED_MQTT_Pin);
 }
+
+#if MODBUS_DIAGNOSTIC_UART_ENABLED
+static const char *Modbus_StatusText(ModbusStatus_t status)
+{
+    switch (status)
+    {
+        case MODBUS_STATUS_TIMEOUT:
+            return "TIMEOUT";
+        case MODBUS_STATUS_UART_ERROR:
+            return "UART_ERROR";
+        case MODBUS_STATUS_PROTOCOL_ERROR:
+            return "PROTOCOL_ERROR";
+        case MODBUS_STATUS_CRC_ERROR:
+            return "CRC_ERROR";
+        case MODBUS_STATUS_EXCEPTION:
+            return "EXCEPTION";
+        case MODBUS_STATUS_OK:
+        default:
+            return "OK";
+    }
+}
+
+static void Modbus_DebugReport(const ModbusDevice_t *device, ModbusStatus_t status)
+{
+    char message[MODBUS_DEBUG_MESSAGE_SIZE];
+    int written;
+    uint16_t index;
+    uint16_t offset;
+
+    if (device == NULL)
+    {
+        return;
+    }
+
+    written = snprintf(message, sizeof(message),
+                       "\r\n[MODBUS] dev=0x%02X status=%s rx_len=%u uart_err=0x%08lX",
+                       device->address, Modbus_StatusText(status), s_rx_length,
+                       (unsigned long)s_uart_error_code);
+    if (written < 0)
+    {
+        return;
+    }
+
+    offset = (uint16_t)written;
+    if ((status == MODBUS_STATUS_EXCEPTION) && (s_rx_length >= 3U) &&
+        (offset < (sizeof(message) - 1U)))
+    {
+        written = snprintf(&message[offset], sizeof(message) - offset,
+                           " exception=0x%02X", s_rx_buffer[2]);
+        if (written > 0)
+        {
+            offset += (uint16_t)written;
+        }
+    }
+
+    if ((s_rx_length > 0U) && (offset < (sizeof(message) - 1U)))
+    {
+        written = snprintf(&message[offset], sizeof(message) - offset, " frame=");
+        if (written > 0)
+        {
+            offset += (uint16_t)written;
+        }
+
+        for (index = 0U; (index < s_rx_length) && (offset < (sizeof(message) - 4U)); index++)
+        {
+            written = snprintf(&message[offset], sizeof(message) - offset,
+                               "%02X ", s_rx_buffer[index]);
+            if (written <= 0)
+            {
+                break;
+            }
+            offset += (uint16_t)written;
+        }
+    }
+
+    if (offset > (sizeof(message) - 3U))
+    {
+        offset = sizeof(message) - 3U;
+    }
+    message[offset++] = '\r';
+    message[offset++] = '\n';
+    (void)HAL_UART_Transmit(&huart1, (uint8_t *)message, offset,
+                            MODBUS_DEBUG_UART_TIMEOUT_MS);
+}
+#endif
