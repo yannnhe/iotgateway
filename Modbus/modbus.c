@@ -12,8 +12,8 @@
 
 #define MODBUS_FUNCTION_READ_HOLDING_REGISTERS   0x03U
 #define MODBUS_RESPONSE_TIMEOUT_MS               100U
-#define MODBUS_LED_PULSE_MS                      30U       // 该时间不能太长！！！
-#define MODBUS_POLL_INTERVAL_MS                  800U
+#define MODBUS_LED_PULSE_MS                      30U       // 关键点：该时间不能太长！！！
+#define MODBUS_POLL_INTERVAL_MS                  3000U
 #define MODBUS_MAX_REGISTERS                     8U
 #define MODBUS_RX_BUFFER_SIZE                    32U
 
@@ -111,7 +111,6 @@ void Modbus(void *argument)
         #if MODBUS_DIAGNOSTIC_UART_ENABLED
             Modbus_DebugReport(&s_devices[0], device1_status);
         #endif
-
         Modbus_IndicateDeviceResult(LED_Data_Pin, device1_status == MODBUS_STATUS_OK);
 
         memset(registers, 0, sizeof(registers));
@@ -127,7 +126,6 @@ void Modbus(void *argument)
         #if MODBUS_DIAGNOSTIC_UART_ENABLED
             Modbus_DebugReport(&s_devices[1], device2_status);
         #endif
-
         Modbus_IndicateDeviceResult(LED_Network_Pin, device2_status == MODBUS_STATUS_OK);
 
         (void)xQueueOverwrite(sensor_data_queue, &s_latest_data);

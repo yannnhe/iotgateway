@@ -1,118 +1,106 @@
-﻿# IoT Gateway 项目交接上下文
+# IoT Gateway - 交接上下文
 
 ## 1. 项目目标
 
-基于 STM32F411 的工业网关：STM32 负责 RS485/Modbus 采集与 P25Q64（8 MiB）离线 Flash Outbox；ESP32-C3 PRO MINI（ESP32C3FN4）负责 Wi-Fi STA、未来 MQTT 和云端通信。两端通过可靠 UART 二进制协议通信。
+STM32F411 工业网关：STM32 采集 RS485/Modbus 数据并写入 P25Q64（8 MiB）离线 Outbox；ESP32-C3 负责 Wi-Fi 和未来 MQTT。两端以可靠 UART 二进制协议通信。
 
 ## 2. 当前目录结构
 
 ```text
-Core/                 CubeMX 生成的 STM32 外设、FreeRTOS 与启动代码
-Modbus/               USART2 + RS485 Modbus RTU 主站采集
-Flash/                P25Q64 底层驱动与高层 Outbox
-ESPlink/              STM32 ↔ ESP32-C3 UART 可靠协议
-ESP32C3/              独立 ESP-IDF 工程
-  components/network/ Wi-Fi STA、重连与网络状态
-  components/uart_link/ ESP UART1 协议实现
-  main/               ESP 应用入口
-Drivers/ Middlewares/  STM32 HAL、CMSIS、FreeRTOS
-cmake/                STM32 CMake 工具链与 CubeMX 配置
+Core/       CubeMX 生成的 STM32 初始化、FreeRTOS
+Modbus/     USART2 + RS485 Modbus 主站
+Flash/      P25Q64 驱动、持久化 Outbox
+ESPLink/    STM32 <-> ESP32 UART 协议
+ESP32C3/    独立 ESP-IDF 工程（network、uart_link、main）
+cmake/      STM32 CMake 工具链
 ```
 
 ## 3. 已完成的功能
 
-- STM32 USART2：PA2/PA3，9600-8N1，RS485 方向控制 PA1（高发送、低接收），RX DMA + IDLE。
-- Modbus：顺序读取地址 `0x01` 的温湿度与地址 `0x02` 的光照；每项有效性写入 `valid_mask`。
-- STM32 Flash：P25Q64 底层页写、扇区擦除、读 ID；Outbox 固定 64 字节记录、掉电提交状态、启动扫描、记录编号恢复、补发、未来 CLOUD_ACK 标记、满时覆盖最旧未上云扇区并写日志。
-- STM32 ESPLink：USART1 PA9/PA10，115200-8N1，DMA/IDLE；COBS、CRC-16/CCITT-FALSE、HELLO/HELLO_ACK、SENSOR_DATA、LINK_ACK、CLOUD_ACK 预留、重传及链路探测。
-- ESP32-C3：Wi-Fi STA 已成功联网；UART1 使用 GPIO20 RX、GPIO21 TX；`uart_link` 已实现 COBS/CRC、HELLO、采样接收/去重/LINK_ACK、NETWORK_STATUS。
-- STM32 Debug 构建已通过：`cmake --preset Debug`、`cmake --build --preset Debug`。
+- STM32 USART2：PA2 TX、PA3 RX、9600-8N1；PA1/RSE 高发送、低接收；RX DMA + IDLE。
+- Modbus：依次读取从机 `0x01`（温湿度，寄存器 `0x0001` x2）和 `0x02`（光照，`0x0002` x2），成功响应均为 9 字节；结果写入 `valid_mask`。
+- P25Q64：固定 64 B Outbox 记录、掉电扫描恢复、补发、云确认状态与扇区回收。
+- ESPLink：COBS + CRC16、HELLO、SENSOR_DATA、LINK_ACK、重传；ESP32-C3 Wi-Fi STA 已联网，UART1 协议已实现。
+- STM32 Debug 构建可通过：`cmake --preset Debug`、`cmake --build --preset Debug`。
 
 ## 4. 正在开发的功能
 
-- RS485/Modbus 稳定性诊断与修复。
-- STM32 ↔ ESP32-C3 实机可靠 UART 联调。
-- MQTT 平台尚未确定；未实现 MQTT 发布、QoS1 PUBACK 到 CLOUD_ACK、云端命令。
+- **最高优先级：RS485/Modbus 帧错误诊断与修复。**
+- STM32 <-> ESP32 实机联调；MQTT、CLOUD_ACK 和命令下行尚未实现。
 
-## 5. 关键技术与协议
+## 5. 关键技术
 
-### 硬件连接
+### RS485 / Modbus
 
-```text
-STM32 USART1 PA9(TX)  → ESP GPIO20(RX)
-STM32 USART1 PA10(RX) ← ESP GPIO21(TX)
-共地，115200-8N1，无流控
-ESP 控制台使用 USB Serial/JTAG，不占 UART1
-```
+- 收发器：**SP3485，3.3 V 半双工**；模块 `RSE` 把 `DE`（高有效）和 `/RE`（低有效）合并控制。
+- SP3485 数据手册：接收使能到 `RO` 输出最大 60 ns，发送禁用最大 120 ns；`/RE=1` 时 `RO` 高阻，`/RE=0` 时接收有效；A/B 开路 fail-safe 输出高。
+- CubeMX 已重新生成并核对：PA1 推挽输出、初始低；PA3 USART2_RX + **GPIO_PULLUP**；USART2 RX DMA1 Stream5 / Channel4 / Normal / High；USART2 与 DMA IRQ 优先级 5。
+- 当前 `Modbus/modbus.c` 使用 `HAL_UART_Transmit()` 后 PA1 切接收，再 `HAL_UARTEx_ReceiveToIdle_DMA()`；超时 100 ms。
+- 当前用户临时开启 `MODBUS_DIAGNOSTIC_UART_ENABLED=1`：在 **Modbus 任务**中经 USART1 输出帧、长度和错误码；不得在 ISR 打印。USART1 同时是 ESPLink，调试输出会干扰 COBS 链路，只可短期取证。
+- 当前源代码的 `MODBUS_POLL_INTERVAL_MS` 是用户为测试设置的 **10000 ms**；不要擅自改回 800 ms。
 
-### UART 协议
-
-```text
-COBS(raw_frame) + 0x00
-raw_frame = version:u8 | type:u8 | flags:u8 |
-            sequence:u16 LE | payload_len:u16 LE |
-            payload | CRC16:u16 LE
-```
-
-- `version=1`；payload 最大 128 字节；CRC 为 CRC-16/CCITT-FALSE（poly `0x1021`、init `0xFFFF`）。
-- 类型：`HELLO=0x01`、`HELLO_ACK=0x02`、`SENSOR_DATA=0x10`、`LINK_ACK=0x11`、`CLOUD_ACK=0x12`、`NETWORK_STATUS=0x13`；`COMMAND/COMMAND_RESULT` 仅预留。
-- SENSOR_DATA：`boot_id:u32 | record_id:u32 | uptime_ms:u32 | temp_x10:i16 | humidity_x10:u16 | illuminance_x1000:u32 | valid_mask:u8`，共 21 字节。
-- LINK_ACK/CLOUD_ACK：`acked_type:u8 | result:u8 | reserved:u16 | boot_id:u32 | record_id:u32`，共 12 字节。
-- STM32：ACK 等待 300 ms；退避重发约 100/250/500 ms，最多 3 次；之后链路离线、每秒 HELLO。
-- LINK_ACK 仅表示 ESP 已接收/入队；只有未来 CLOUD_ACK 才允许 STM32 将 Flash 记录标记已上云。
-
-### Flash 分区
+### STM32 <-> ESP32
 
 ```text
-0x000000 ~ 0x0FFFFF   1 MiB：系统日志区
-0x100000 ~ 0x7FFFFF   7 MiB：Outbox
+STM32 PA9/TX -> ESP GPIO20/RX
+STM32 PA10/RX <- ESP GPIO21/TX
+115200-8N1，共地，无流控
 ```
 
-NOR 状态：`0xFF` 空白，`0xFE` 已提交未上云，`0xFC` 已云确认。只允许 1→0 编程；整扇区擦除后复用。
+协议为 `COBS(raw_frame) + 0x00`；raw frame 含 version/type/flags/sequence/payload length/payload/CRC-16/CCITT-FALSE。LINK_ACK 仅确认 ESP 已接收，只有未来 CLOUD_ACK 才回收 Flash 记录。
+
+### Flash
+
+```text
+0x000000-0x0FFFFF  日志区 1 MiB
+0x100000-0x7FFFFF  Outbox 7 MiB
+```
+
+状态：`0xFF` 空、`0xFE` 已提交、`0xFC` 已云确认；NOR Flash 仅允许 1 -> 0 编程。
 
 ## 6. 重要文件
 
 | 文件 | 说明 |
 |---|---|
-| `Modbus/modbus.c` | 设备轮询、CRC、RS485 收发方向、USART2 DMA/IDLE、采样数据提交到 Flash。 |
-| `Flash/spi_flash.c` | P25Q64 SPI 底层读、写、擦除。 |
-| `Flash/flash.c` | Outbox、日志、恢复、扇区复用、补发。 |
-| `ESPlink/ESPLink.c` | STM32 UART1 协议、DMA、COBS、ACK 和重传。 |
-| `Core/Src/freertos.c` | 初始化 Modbus、Flash Outbox、ESPLink，并创建任务。 |
-| `ESP32C3/components/network/network.c` | Wi-Fi STA、DHCP、断线指数退避重连、自定义网络事件。 |
-| `ESP32C3/components/uart_link/uart_link.c` | ESP UART1、COBS、SENSOR_DATA 去重与 ACK、网络状态上报。 |
-| `ESP32C3/main/main.c` | ESP NVS、网络事件循环、UART Link 与 Wi-Fi 启动。 |
-| `iotgateway.ioc` | CubeMX 配置；变更外设后须重新生成并保留 USER CODE。 |
+| `Modbus/modbus.c` | 当前问题核心：轮询、PA1 方向、USART2 DMA/IDLE、诊断输出。 |
+| `Modbus/include/modbus.h` | `SensorData_t`、`valid_mask`、临时诊断宏。 |
+| `Core/Src/usart.c` / `iotgateway.ioc` | USART2、PA3 Pull-up、DMA 配置。 |
+| `Core/Src/gpio.c` | PA1/RSE 初始低及 GPIO 配置。 |
+| `Flash/flash.c` / `Flash/spi_flash.c` | Outbox 与 P25Q64。 |
+| `ESPLink/ESPLink.c` | UART1 协议；不得与长期调试打印竞争。 |
+| `Core/Src/freertos.c` | Modbus、Flash、ESPLink 任务创建。 |
 
-## 7. 已知问题
+## 7. 已知问题与已获得证据
 
-- 当前 RS485 两从机无法稳定在同一轮都读取成功。
-- 日志证明：设备 1 偶尔有正确 9 字节帧；设备 2 常见 `UART_ERROR`，`uart_err=0x00000004`，即 `HAL_UART_ERROR_FE`（帧错误），还出现超时。
-- 设备 1 曾收到截断前缀：`01 03 04 00 FE 02`，应为完整 9 字节帧，说明存在物理层/收发切换/接收时序问题。
-- 优先排查：设备 2 的地址与 9600-8N1 参数、设备和支线、A/B/共地、总线拓扑、120 Ω 终端和偏置；再用逻辑分析仪观察 PA1、USART2 TX/RX、RS485 A/B 的 TX→RX 切换。
-- 当前代码在 `HAL_UART_Transmit()` 后才切 RX 并启动 DMA；快速从机响应时可能错过首字节。不要仅靠延长 100 ms 超时解决。
-- `Modbus_PulseLed()` 会阻塞 Modbus 任务 30 ms，仅影响轮询节奏，不是已确认的主因。
-- ESP 尚无 MQTT 消费者；`s_uplink_queue` 仅有 16 条容量，填满后 ESP 会返回 LINK_ACK `result=1`，STM32 会保留 Flash 数据。
-- ESP32-C3 GPIO21 启动时的 ROM 杂波预期存在；必须依赖 COBS、长度和 CRC 丢弃，不烧 eFuse 关闭日志。
+- 两从机并非始终能在同一轮成功；成功时两者都有 CRC 正确的 9 B 帧。
+- 失败日志出现 `HAL_UART_ERROR_FE`：`uart_err=0x00000004`，常见 `rx_len=0`。
+- 最关键证据：曾收到
 
-## 8. 下一步
+  ```text
+  00 02 03 04 00 03 DA 63 22 7A
+  ```
 
-1. 先完成 RS485 硬件与时序排查：单独测试设备 2、交换两设备支线、确认设备参数、获取 PA1/TX/RX/A-B 波形。
-2. 根据测量结果修改 Modbus TX→RX/DMA 启动时序；保持 Modbus 任务不因网络或 Flash 长时间阻塞。
-3. 编译并烧录 STM32，验证连续多轮中两个设备均可稳定得到 `rx_len=9` 且 CRC 正确。
-4. 再进行 STM32/ESP UART HELLO、LINK_ACK、NETWORK_STATUS 实机联调。
-5. 确定 MQTT 平台后，实现 ESP 发布、QoS1 PUBACK、CLOUD_ACK、Outbox 回收和命令下行。
+  去掉前导 `00` 后是 CRC 正确的完整 `0x02` 响应（CRC 为 `22 7A`）。说明至少一次异常字节进入了 USART2 的 DMA 接收窗口，随后真实从机响应正确到达。
+- USB-TTL 监听 PA3 时有大量 `00`/偶发杂字节。发送期间 `RSE=1` 会使 SP3485 `RO` 高阻；无 PA1 时间对齐的 USB 字节流不能证明这些字节被 STM32 接收。PA3 Pull-up 已启用，但 USB 探头自身偏置仍可能把高阻状态解码为 `00`。
+- 仅加入 UART1 调试打印有时改善、但不稳定；单纯增加设备间延时无效。不要把打印或延时当成修复。
+- 数据手册的 60/120 ns 时序远小于软件从 PA1 写入到启动 DMA 的时间，因此尚无证据支持加入毫秒级“收发器稳定延时”。
+
+## 8. 下一步要做什么
+
+1. 保持当前临时诊断，收集包含失败前后的 `status/rx_len/uart_err/frame` 日志；完成后关闭 UART1 文本输出。
+2. 用逻辑分析仪/示波器**同步**采集 PA1(RSE)、PA2(DI)、PA3(RO)，最好加 A-B 差分；以 PA1 下降沿触发。仅分析 PA1 已低后的 PA3。
+3. 若 PA1 低后仍先出现完整伪 `0x00` 或停止位低，记录其相对 PA1 的时间与 A-B/RO 波形；据此再决定是否修改“切接收后的清标志/启动 DMA”顺序。不要先盲改协议、超时或轮询策略。
+4. 修复后验证两个从机同时接入，连续 1 小时：均成功、无 FE、无超时、无 CRC/长度错误；再继续 ESPLink 实机联调和 MQTT。
 
 ## 9. 约束与注意事项
 
-- 新 agent 必须先阅读并理解本文件和相关源码；在用户未明确授权前，只分析和提问，不直接改代码。
-- 使用 `apply_patch` 编辑；保留现有用户改动，不使用 `git reset --hard`、`git checkout --` 等破坏性命令。
-- 不破坏 CubeMX 生成结构；对生成文件的手写改动应放在 USER CODE 区，或优先放独立模块。
-- PA1 的“高发送、低接收”已按硬件验证，不得擅自反转。
-- 不在 UART ISR/回调中打印、解析协议或进行 Flash 操作；回调只记录状态并通知任务。
-- 不能把 ESP-IDF 文件或构建产物加入 STM32 CMake 目标；两套固件独立构建。
-- Modbus 与 Flash/UART 逻辑分层：采样任务不等待网络；Flash 由 Outbox 任务独占；UART 协议由 ESPLink 任务处理。
+- 新 agent 必须先阅读本文件和相关源码；**用户未明确授权前，只分析和逐项提问，不直接改代码。**
+- 使用 `apply_patch`；保留用户已有改动。不要 `git reset --hard`、`git checkout --` 等破坏性操作。
+- 不破坏 CubeMX 结构；生成文件手写内容放 USER CODE 区或独立模块。PA1 极性已验证，禁止反转。
+- UART ISR/回调只能记录状态并通知任务：禁止打印、解析协议或 Flash 操作。
+- Modbus 不等待网络；Flash 仅由 Outbox 任务独占；ESPLink 仅由 ESPLink 任务管理。不要把 ESP-IDF 文件加入 STM32 CMake 目标。
+- 当前工作区有用户改动：`Core/Src/usart.c`、`iotgateway.ioc`、`Modbus/modbus.c`；不要覆盖。`.codex_pdf_deps/` 是会话为只读 PDF 解析临时安装的依赖，不属于产品源码。
 
 ## 给下一位 agent 的一句话
 
-先完整阅读本文件和相关代码，理解 STM32F411 RS485/Flash 与 ESP32-C3 Wi-Fi/UART 网关架构，优先诊断并确认当前 RS485 帧错误根因；在用户明确授权前只分析和逐项提问，不直接开发或修改源码。
+先理解 STM32F411 的 SP3485 RS485/Modbus（PA1 合并 DE+/RE、USART2 DMA/IDLE）与 Flash/ESPLink 分层；当前要用同步 PA1/PA2/PA3/A-B 波形和失败日志确认“前导伪 00 / FE”进入 DMA 的根因，未经用户明确授权不得修改源码。
