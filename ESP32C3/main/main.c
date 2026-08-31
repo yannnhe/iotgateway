@@ -6,6 +6,7 @@
 #include "sdkconfig.h"
 
 #include "network.h"
+#include "mqtt_uplink.h"
 #include "uart_link.h"
 
 static const char *TAG = "main";
@@ -110,6 +111,18 @@ void app_main(void)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Network initialization failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    err = mqtt_uplink_init();
+    if (err == ESP_ERR_INVALID_ARG) {
+        ESP_LOGW(TAG,
+                 "MQTT uplink not started because its configuration is empty. "
+                 "Run idf.py menuconfig and open MQTT Uplink Configuration.");
+        return;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "MQTT uplink initialization failed: %s", esp_err_to_name(err));
         return;
     }
 

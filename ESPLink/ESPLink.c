@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "flash.h"
+#include "led_diagnostic.h"
 #include "queue.h"
 #include "rtc.h"
 #include "semphr.h"
@@ -436,6 +437,7 @@ static void ESPLink_HandleHello(const uint8_t *payload, uint16_t length)
     if ((length != sizeof(response)) || (payload[1] != ESP_LINK_PROTOCOL_VERSION)) return;
 
     s_link_online = true;
+    LedDiagnostic_EspLinkOnline();
     response[0] = ESP_LINK_ROLE_STM32;
     response[1] = ESP_LINK_PROTOCOL_VERSION;
     ESPLink_WriteU32(&response[2], s_boot_id);
@@ -446,7 +448,11 @@ static void ESPLink_HandleHello(const uint8_t *payload, uint16_t length)
 // 处理 HELLO_ACK 消息
 static void ESPLink_HandleHelloAck(const uint8_t *payload, uint16_t length)
 {
-    if ((length == 10U) && (payload[1] == ESP_LINK_PROTOCOL_VERSION)) s_link_online = true;
+    if ((length == 10U) && (payload[1] == ESP_LINK_PROTOCOL_VERSION))
+    {
+        s_link_online = true;
+        LedDiagnostic_EspLinkOnline();
+    }
 }
 
 /*
@@ -465,7 +471,12 @@ static void ESPLink_HandleLinkAck(const uint8_t *payload, uint16_t length)
     uint32_t boot_id;
     uint32_t record_id;
 
-    if ((length != 12U) || (payload[0] != ESP_LINK_MSG_SENSOR_DATA) || (payload[1] != 0U)) return;
+    if ((length != 12U) || (payload[0] != ESP_LINK_MSG_SENSOR_DATA)) return;
+    if (payload[1] != 0U)
+    {
+        LedDiagnostic_EspLinkRetry();
+        return;
+    }
 
     boot_id = ESPLink_ReadU32(&payload[4]);
     record_id = ESPLink_ReadU32(&payload[8]);
@@ -474,6 +485,7 @@ static void ESPLink_HandleLinkAck(const uint8_t *payload, uint16_t length)
         // 记录完成“ESP 已接收”的链路确认
         s_pending.waiting_ack = false;
         s_pending.retry_pending = false;
+        LedDiagnostic_LinkAckReceived();
     }
 }
 
@@ -510,7 +522,11 @@ static bool ESPLink_SendSensor(const FlashOutboxRecord_t *record)
     ESPLink_WriteU16(&payload[14], record->humidity_x10);
     ESPLink_WriteU32(&payload[16], record->illuminance_x1000);
     payload[20] = record->valid_mask;
-    if (!ESPLink_SendFrame(ESP_LINK_MSG_SENSOR_DATA, ESP_LINK_FLAG_ACK_REQUESTED, payload, sizeof(payload), &s_pending.sequence)) return false;
+    if (!ESPLink_SendFrame(ESP_LINK_MSG_SENSOR_DATA, ESP_LINK_FLAG_ACK_REQUESTED, payload, sizeof(payload), &s_pending.sequence))
+    {
+        LedDiagnostic_EspLinkRetry();
+        return false;
+    }
     s_pending.deadline = xTaskGetTickCount() + pdMS_TO_TICKS(ESP_LINK_ACK_TIMEOUT_MS);
     return true;
 }
@@ -556,10 +572,12 @@ static void ESPLink_ServicePendingSensor(void)
         {
             s_pending.waiting_ack = false;
             s_link_online = false; // 三次重传超时，认为链路已断开
+            LedDiagnostic_EspLinkRetry();
             return;
         }
         s_pending.retry_due = now + pdMS_TO_TICKS(retry_backoff_ms[s_pending.retry_count++]);
         s_pending.retry_pending = true;
+        LedDiagnostic_EspLinkRetry();
     }
 }
 

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "ESPLink.h"
+#include "led_diagnostic.h"
 #include "queue.h"
 #include "spi_flash.h"
 #include "task.h"
@@ -110,10 +111,12 @@ bool Flash_OutboxInit(uint32_t boot_id)
     s_boot_id = boot_id;
     s_next_slot = 0U;
     s_replay_slot = 0U;
+    LedDiagnostic_FlashScanStarted();
     
     // 扫描整个 7 MiB Outbox 区域，查找最大记录号和第一个空槽位
     for (slot = 0U; slot < FLASH_OUTBOX_SLOT_COUNT; slot++)
     {
+        LedDiagnostic_FlashScanProgress();
         if (!Flash_ReadRecord(slot, &record)) return false;
 
         if (Flash_IsErased(&record) && !have_empty_slot)
@@ -130,6 +133,7 @@ bool Flash_OutboxInit(uint32_t boot_id)
 
     // 恢复下一条业务记录号
     s_next_record_id = have_record ? (max_record_id + 1U) : 1U;
+    LedDiagnostic_FlashScanFinished();
     return true;
 }
 
@@ -181,13 +185,19 @@ void Flash_OutboxTask(void *argument)
                 record.reserved = 0U;
 
                 // 找空闲槽位；若没有则回收扇区
-                if (!Flash_FindFreeSlot(&slot) && !Flash_ReclaimSector(&slot)) continue;
+                if (!Flash_FindFreeSlot(&slot) && !Flash_ReclaimSector(&slot))
+                {
+                    LedDiagnostic_FlashWriteFailed();
+                    continue;
+                }
 
                 if (Flash_WriteRecord(slot, &record))
                 {
                     s_next_slot = (slot + 1U) % FLASH_OUTBOX_SLOT_COUNT;
+                    LedDiagnostic_FlashWriteCommitted();
                     (void)ESPLink_QueueSensor(&record, 0U); // 成功后投递给 ESPLink UART 队列
                 }
+                else LedDiagnostic_FlashWriteFailed();
             }
             else if (event.type == FLASH_EVENT_CLOUD_ACK) // 收到 CLOUD_ACK
             {

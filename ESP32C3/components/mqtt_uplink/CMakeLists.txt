@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "mqtt_uplink.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        esp_event
+        mqtt
+        network
+        uart_link
+    PRIV_REQUIRES
+        freertos
+)

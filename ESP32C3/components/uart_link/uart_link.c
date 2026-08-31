@@ -59,18 +59,8 @@ typedef struct
 {
     uint32_t boot_id;
     uint32_t record_id;
-    uint32_t uptime_ms;
-    int16_t temperature_x10;
-    uint16_t humidity_x10;
-    uint32_t illuminance_x1000;
-    uint8_t valid_mask;
-} uart_link_sensor_data_t; // 传感器数据结构体
-
-typedef struct
-{
-    uint32_t boot_id;
-    uint32_t record_id;
     bool valid;
+    bool cloud_acked; // “已云确认”状态，用于补发 CLOUD_ACK
 } uart_link_dedupe_entry_t; // 去重槽位结构体
 
 static QueueHandle_t s_uart_event_queue;
@@ -80,12 +70,20 @@ static QueueHandle_t s_uplink_queue;
 static uint16_t s_sequence;                                         // 本端每发送一帧递增的 16 位序号                                
 static uint32_t s_boot_id;                                          // ESP 本次启动随机生成的 32 位标识
 static bool s_link_online;                                          // 链接状态
+static volatile bool s_mqtt_connected;                              // MQTT 会话状态
 static uint8_t s_encoded_frame[UART_LINK_MAX_WIRE_FRAME];           // 编码后的接收帧
 static size_t s_encoded_length;                                     // 编码后的接收帧长度
 static TickType_t s_last_rx_tick;                                   // 上次接收时间戳
 
 static uart_link_dedupe_entry_t s_dedupe[UART_LINK_DEDUPE_SLOTS];   // 去重槽位数组
 static size_t s_dedupe_next;                                        // 下一个去重槽位索引
+
+/* 
+ * 去重表自旋锁，原因是现在有两个不同任务访问去重表：
+ * - UART 接收任务：检查重复、登记新记录；
+ * - MQTT 回调任务：Broker PUBACK 后标记 cloud_acked=true
+*/
+static portMUX_TYPE s_dedupe_lock = portMUX_INITIALIZER_UNLOCKED;
 
 // 静态函数声明
 static uint16_t crc16_ccitt(const uint8_t *data, size_t length);
@@ -100,9 +98,11 @@ static void send_hello(void);
 static void send_hello_ack(void);
 static void send_network_status(void);
 static void send_link_ack(uint32_t boot_id, uint32_t record_id, uint8_t result);
+static void send_cloud_ack(uint32_t boot_id, uint32_t record_id, uint8_t result);
 static void process_encoded_frame(const uint8_t *encoded, size_t encoded_length);
 static void process_sensor_data(const uint8_t *payload, size_t payload_length);
 static bool sensor_seen(uint32_t boot_id, uint32_t record_id);
+static bool sensor_cloud_acked(uint32_t boot_id, uint32_t record_id);
 static void remember_sensor(uint32_t boot_id, uint32_t record_id);
 static void network_event_handler(void *handler_arg, esp_event_base_t event_base, int32_t event_id, void *event_data);
 static void uart_rx_task(void *argument);
@@ -374,7 +374,7 @@ static void send_network_status(void)
     }
 
     // TBD: MQTT 状态当前固定 0，表示未配置
-    payload[1] = 0U; /* MQTT is intentionally not configured in the first release. */
+    payload[1] = s_mqtt_connected ? 2U : 0U;
     
     if (s_link_online) payload[2] |= 0x02U;
     else payload[2] &= ~0x02U;
@@ -394,26 +394,62 @@ static void send_link_ack(uint32_t boot_id, uint32_t record_id, uint8_t result)
     (void)queue_frame(UART_LINK_MSG_LINK_ACK, 0U, payload, sizeof(payload));
 }
 
+// 构造 12 字节 CLOUD_ACK
+static void send_cloud_ack(uint32_t boot_id, uint32_t record_id, uint8_t result)
+{
+    uint8_t payload[12] = {0};
+
+    payload[0] = UART_LINK_MSG_SENSOR_DATA;
+    payload[1] = result;
+    write_u32_le(&payload[4], boot_id);
+    write_u32_le(&payload[8], record_id);
+    (void)queue_frame(UART_LINK_MSG_CLOUD_ACK, 0U, payload, sizeof(payload));
+}
+
 // 检查传感器数据是否已存在，若发现相同 boot_id + record_id，返回 true
 static bool sensor_seen(uint32_t boot_id, uint32_t record_id)
 {
+    bool seen = false;
+
+    portENTER_CRITICAL(&s_dedupe_lock);
     for (size_t index = 0U; index < UART_LINK_DEDUPE_SLOTS; index++) {
         if (s_dedupe[index].valid && s_dedupe[index].boot_id == boot_id &&
             s_dedupe[index].record_id == record_id) {
-            return true;
+            seen = true;
+            break;
         }
     }
-    return false;
+    portEXIT_CRITICAL(&s_dedupe_lock);
+    return seen;
+}
+
+static bool sensor_cloud_acked(uint32_t boot_id, uint32_t record_id)
+{
+    bool cloud_acked = false;
+
+    portENTER_CRITICAL(&s_dedupe_lock);
+    for (size_t index = 0U; index < UART_LINK_DEDUPE_SLOTS; index++) {
+        if (s_dedupe[index].valid && s_dedupe[index].boot_id == boot_id &&
+            s_dedupe[index].record_id == record_id) {
+            cloud_acked = s_dedupe[index].cloud_acked;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_dedupe_lock);
+    return cloud_acked;
 }
 
 // 记录传感器数据，若已存在相同 boot_id + record_id，不记录
 // 写入位置循环移动；第 33 条开始覆盖最早的一项
 static void remember_sensor(uint32_t boot_id, uint32_t record_id)
 {
+    portENTER_CRITICAL(&s_dedupe_lock);
     s_dedupe[s_dedupe_next].boot_id = boot_id;
     s_dedupe[s_dedupe_next].record_id = record_id;
     s_dedupe[s_dedupe_next].valid = true;
+    s_dedupe[s_dedupe_next].cloud_acked = false;
     s_dedupe_next = (s_dedupe_next + 1U) % UART_LINK_DEDUPE_SLOTS;
+    portEXIT_CRITICAL(&s_dedupe_lock);
 }
 
 // 处理 SENSOR_DATA 消息
@@ -445,6 +481,9 @@ static void process_sensor_data(const uint8_t *payload, size_t payload_length)
     // 若已经接收过，直接重新发送成功 ACK，不重复入队
     if (sensor_seen(sensor.boot_id, sensor.record_id)) {
         send_link_ack(sensor.boot_id, sensor.record_id, 0U);
+        if (sensor_cloud_acked(sensor.boot_id, sensor.record_id)) {
+            send_cloud_ack(sensor.boot_id, sensor.record_id, 0U);
+        }
         return;
     }
 
@@ -455,6 +494,43 @@ static void process_sensor_data(const uint8_t *payload, size_t payload_length)
     }
     remember_sensor(sensor.boot_id, sensor.record_id);
     send_link_ack(sensor.boot_id, sensor.record_id, 0U);
+}
+
+// MQTT 组件读取上行队列的接口
+esp_err_t uart_link_receive_uplink(uart_link_sensor_data_t *sensor, uint32_t timeout_ms)
+{
+    TickType_t wait_ticks;
+
+    if (sensor == NULL || s_uplink_queue == NULL) return ESP_ERR_INVALID_STATE;
+    wait_ticks = timeout_ms == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    return xQueueReceive(s_uplink_queue, sensor, wait_ticks) == pdPASS ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+// Broker 确认入口
+esp_err_t uart_link_acknowledge_cloud(uint32_t boot_id, uint32_t record_id)
+{
+    bool found = false;
+
+    portENTER_CRITICAL(&s_dedupe_lock);
+    for (size_t index = 0U; index < UART_LINK_DEDUPE_SLOTS; index++) {
+        if (s_dedupe[index].valid && s_dedupe[index].boot_id == boot_id &&
+            s_dedupe[index].record_id == record_id) {
+            s_dedupe[index].cloud_acked = true;
+            found = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_dedupe_lock);
+    if (!found) return ESP_ERR_NOT_FOUND;
+
+    send_cloud_ack(boot_id, record_id, 0U);
+    return ESP_OK;
+}
+
+void uart_link_set_mqtt_connected(bool connected)
+{
+    s_mqtt_connected = connected;
+    send_network_status();
 }
 
 // 对单个完整 COBS 帧解码：验证协议版本、payload 长度和 CRC

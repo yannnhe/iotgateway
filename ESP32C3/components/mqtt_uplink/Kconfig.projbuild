@@ -1,0 +1,28 @@
+menu "MQTT Uplink Configuration"
+
+    config MQTT_UPLINK_BROKER_URI
+        string "Broker URI"
+        default ""
+        help
+            MQTT Broker URI, for example mqtt://mqtt.bemfa.com:9501.
+            Leave it out of source code and configure it with idf.py menuconfig.
+
+    config MQTT_UPLINK_BEMFA_UID
+        string "Bemfa private key (MQTT Client ID)"
+        default ""
+        help
+            The 32-character Bemfa private key. It is sent as the MQTT Client ID;
+            this connection intentionally does not use an MQTT username or password.
+
+    config MQTT_UPLINK_TOPIC
+        string "Uplink topic"
+        default ""
+        help
+            Bemfa device topic used for sensor JSON uplink.
+
+    config MQTT_UPLINK_KEEPALIVE_SECONDS
+        int "MQTT keepalive (seconds)"
+        default 120
+        range 10 3600
+
+endmenu

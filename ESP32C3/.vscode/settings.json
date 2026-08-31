@@ -32,6 +32,6 @@
     "--query-driver=**",
     "--compile-commands-dir=e:\\Work\\Projects\\iotgateway\\ESP32C3\\build"
   ],
-  "idf.portWin": "COM10",
+  "idf.portWin": "COM7",
   "idf.flashType": "JTAG"
 }

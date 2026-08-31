@@ -11,4 +11,5 @@ target_include_directories(esp_link
 target_link_libraries(esp_link
     PUBLIC
         stm32cubemx
+        led_diagnostic
 )

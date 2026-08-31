@@ -1,106 +1,96 @@
-# IoT Gateway - 交接上下文
+# IoT Gateway — 项目上下文
 
-## 1. 项目目标
+## 1. 项目目标与当前边界
 
-STM32F411 工业网关：STM32 采集 RS485/Modbus 数据并写入 P25Q64（8 MiB）离线 Outbox；ESP32-C3 负责 Wi-Fi 和未来 MQTT。两端以可靠 UART 二进制协议通信。
+本项目把现场 Modbus 传感器数据可靠地上送至云端：
+
+```text
+STM32F411（RS485/Modbus 采集）
+  → P25Q64 Flash Outbox（掉电可恢复的本地队列）
+  → ESPLink（STM32 ↔ ESP32-C3：UART/COBS/CRC16）
+  → ESP32-C3 uart_link 队列
+  → Wi-Fi / MQTT 上行
+```
+
+当前 MQTT 上行最小闭环已经实现并能够上传数据，但有待联调的“上传一段时间后停止、STM32 绿灯连续三闪”问题。本阶段暂时搁置 MQTT，下一项工作是 **LVGL 的显示/交互开发**；未经用户明确授权，不要直接修改 LVGL 或其他代码。
 
 ## 2. 当前目录结构
 
 ```text
-Core/       CubeMX 生成的 STM32 初始化、FreeRTOS
-Modbus/     USART2 + RS485 Modbus 主站
-Flash/      P25Q64 驱动、持久化 Outbox
-ESPLink/    STM32 <-> ESP32 UART 协议
-ESP32C3/    独立 ESP-IDF 工程（network、uart_link、main）
-cmake/      STM32 CMake 工具链
+Core/                    STM32 CubeMX 初始化、FreeRTOS 与应用任务
+Modbus/                  USART2 + SP3485 Modbus 主站
+Flash/                   P25Q64 驱动与持久化 Outbox
+ESPLink/                 STM32 ↔ ESP32 UART 可靠传输协议
+ESP32C3/                 独立 ESP-IDF 工程
+  components/network/    Wi-Fi STA、网络事件和自动重连
+  components/uart_link/  ESP 侧 UART 协议、上行队列、CLOUD_ACK
+  components/mqtt_uplink/MQTT 上行组件
+  main/                  ESP32 启动顺序
+cmake/                   STM32 CMake 工具链
 ```
 
 ## 3. 已完成的功能
 
-- STM32 USART2：PA2 TX、PA3 RX、9600-8N1；PA1/RSE 高发送、低接收；RX DMA + IDLE。
-- Modbus：依次读取从机 `0x01`（温湿度，寄存器 `0x0001` x2）和 `0x02`（光照，`0x0002` x2），成功响应均为 9 字节；结果写入 `valid_mask`。
-- P25Q64：固定 64 B Outbox 记录、掉电扫描恢复、补发、云确认状态与扇区回收。
-- ESPLink：COBS + CRC16、HELLO、SENSOR_DATA、LINK_ACK、重传；ESP32-C3 Wi-Fi STA 已联网，UART1 协议已实现。
-- STM32 Debug 构建可通过：`cmake --preset Debug`、`cmake --build --preset Debug`。
+- **RS485 / Modbus：**STM32 以 USART2（PA2/PA3，9600-8N1）和 SP3485（PA1 控制 DE+/RE）轮询传感器。RX 使用 DMA + IDLE。
+- **传感器数据：**每轮读取地址 `0x01` 的温湿度（寄存器 `0x0001`，2 个）和地址 `0x02` 的光照（寄存器 `0x0002`，2 个），以 `valid_mask` 标记本轮有效字段；当前轮询间隔约 800 ms。
+- **Flash Outbox：**P25Q64 中使用 64 B 固定记录，支持掉电启动全量扫描恢复、重发、云端确认和扇区回收。Outbox 区域为 `0x100000–0x7FFFFF`（7 MiB）；日志区为 `0x000000–0x0FFFFF`（1 MiB）。状态遵循 NOR Flash 仅能由 1 写为 0：`0xFF` 空、`0xFE` 已提交、`0xFC` 已云端确认。
+- **ESPLink：**COBS 编码加 `0x00` 分帧、CRC-16/CCITT-FALSE 校验，具备 `HELLO`、`SENSOR_DATA`、`LINK_ACK`、`CLOUD_ACK` 及重传机制。
+- **ESP32-C3：**Wi-Fi STA 自动重连、UART1 链路和上行队列均已实现。
+- **MQTT 上行：**已通过 ESP-IDF `esp-mqtt`（受管依赖 `espressif/mqtt 1.1.0`）实现。数据以 JSON、QoS 1、retain=false、MQTT 3.1.1、Clean Session 上报；连接断开会自动重连。`dependencies.lock` 已生成。
 
-## 4. 正在开发的功能
+## 4. 可靠性确认边界（必须保持）
 
-- **最高优先级：RS485/Modbus 帧错误诊断与修复。**
-- STM32 <-> ESP32 实机联调；MQTT、CLOUD_ACK 和命令下行尚未实现。
+- `LINK_ACK` 只表示 ESP32 已在本地接收 ESPLink 数据，**不能**据此回收 STM32 Flash 记录。
+- 仅当 MQTT broker 对对应 QoS 1 消息返回 `PUBACK` 后，ESP32 才可向 STM32 发送 `CLOUD_ACK`；收到该 `CLOUD_ACK` 后，Flash Outbox 才能标记记录为已确认并回收。
+- STM32 UART 连线：`PA9/TX → ESP GPIO20/RX`，`PA10/RX ← ESP GPIO21/TX`，115200-8N1、共地、无硬件流控。
+- UART ISR/回调只记录状态并通知任务；禁止在 ISR 中打印、解析协议或操作 Flash。Flash 仅由 Outbox 任务独占，ESPLink 仅由 ESPLink 任务管理，Modbus 不能等待网络。
 
-## 5. 关键技术
+## 5. MQTT 现状（暂不继续开发）
 
-### RS485 / Modbus
+组件文件：
 
-- 收发器：**SP3485，3.3 V 半双工**；模块 `RSE` 把 `DE`（高有效）和 `/RE`（低有效）合并控制。
-- SP3485 数据手册：接收使能到 `RO` 输出最大 60 ns，发送禁用最大 120 ns；`/RE=1` 时 `RO` 高阻，`/RE=0` 时接收有效；A/B 开路 fail-safe 输出高。
-- CubeMX 已重新生成并核对：PA1 推挽输出、初始低；PA3 USART2_RX + **GPIO_PULLUP**；USART2 RX DMA1 Stream5 / Channel4 / Normal / High；USART2 与 DMA IRQ 优先级 5。
-- 当前 `Modbus/modbus.c` 使用 `HAL_UART_Transmit()` 后 PA1 切接收，再 `HAL_UARTEx_ReceiveToIdle_DMA()`；超时 100 ms。
-- 当前用户临时开启 `MODBUS_DIAGNOSTIC_UART_ENABLED=1`：在 **Modbus 任务**中经 USART1 输出帧、长度和错误码；不得在 ISR 打印。USART1 同时是 ESPLink，调试输出会干扰 COBS 链路，只可短期取证。
-- 当前源代码的 `MODBUS_POLL_INTERVAL_MS` 是用户为测试设置的 **10000 ms**；不要擅自改回 800 ms。
-
-### STM32 <-> ESP32
-
-```text
-STM32 PA9/TX -> ESP GPIO20/RX
-STM32 PA10/RX <- ESP GPIO21/TX
-115200-8N1，共地，无流控
-```
-
-协议为 `COBS(raw_frame) + 0x00`；raw frame 含 version/type/flags/sequence/payload length/payload/CRC-16/CCITT-FALSE。LINK_ACK 仅确认 ESP 已接收，只有未来 CLOUD_ACK 才回收 Flash 记录。
-
-### Flash
-
-```text
-0x000000-0x0FFFFF  日志区 1 MiB
-0x100000-0x7FFFFF  Outbox 7 MiB
-```
-
-状态：`0xFF` 空、`0xFE` 已提交、`0xFC` 已云确认；NOR Flash 仅允许 1 -> 0 编程。
-
-## 6. 重要文件
-
-| 文件 | 说明 |
+| 文件 | 作用 |
 |---|---|
-| `Modbus/modbus.c` | 当前问题核心：轮询、PA1 方向、USART2 DMA/IDLE、诊断输出。 |
-| `Modbus/include/modbus.h` | `SensorData_t`、`valid_mask`、临时诊断宏。 |
-| `Core/Src/usart.c` / `iotgateway.ioc` | USART2、PA3 Pull-up、DMA 配置。 |
-| `Core/Src/gpio.c` | PA1/RSE 初始低及 GPIO 配置。 |
-| `Flash/flash.c` / `Flash/spi_flash.c` | Outbox 与 P25Q64。 |
-| `ESPLink/ESPLink.c` | UART1 协议；不得与长期调试打印竞争。 |
-| `Core/Src/freertos.c` | Modbus、Flash、ESPLink 任务创建。 |
+| `ESP32C3/components/mqtt_uplink/mqtt_uplink.c` | MQTT 连接、JSON 组包、QoS 1 发布、PUBACK 与 CLOUD_ACK 对应 |
+| `ESP32C3/components/mqtt_uplink/include/mqtt_uplink.h` | MQTT 上行组件接口 |
+| `ESP32C3/components/mqtt_uplink/CMakeLists.txt` | 组件构建声明 |
+| `ESP32C3/components/mqtt_uplink/Kconfig.projbuild` | Broker URI、巴法 UID（Client ID）、上报 topic、keepalive 等私密/部署配置 |
+| `ESP32C3/components/mqtt_uplink/idf_component.yml` | `espressif/mqtt` 受管依赖 |
 
-## 7. 已知问题与已获得证据
+- Broker、UID、topic 等部署参数必须保留在 Kconfig / `sdkconfig`，不得硬编码或在回复中重复泄露。
+- 上报 JSON 字段为：`boot_id`、`record_id`、`uptime_ms`、`temperature`、`humidity`、`illuminance`、`valid_mask`。
+- 发布使用 `esp_mqtt_client_enqueue(..., qos=1, retain=false, store=true)`，网络发送由 esp-mqtt 内部任务异步完成；STM32 Flash Outbox 才是跨掉电持久化来源。
+- 已知联调问题：运行一段时间后云端更新停止，同时 STM32 绿灯连续三闪。三闪由 `LedDiagnostic_EspLinkRetry()` 表示 `LINK_ACK` 超时/失败或 ESP32 回复 `LINK_ACK result=1`。最可能路径是 MQTT `PUBACK` 未持续释放 `s_pending[16]`，导致 MQTT 不再消费 UART 上行队列，`uart_link` 的 16 项队列满并对 STM32 返回失败。需结合 ESP32 故障前后日志确认 PUBACK、断连或 esp-mqtt outbox 状态；在有日志结论前不要武断改协议。
 
-- 两从机并非始终能在同一轮成功；成功时两者都有 CRC 正确的 9 B 帧。
-- 失败日志出现 `HAL_UART_ERROR_FE`：`uart_err=0x00000004`，常见 `rx_len=0`。
-- 最关键证据：曾收到
+## 6. 临时 LED 联调指示（STM32，低电平点亮）
 
-  ```text
-  00 02 03 04 00 03 DA 63 22 7A
-  ```
+三颗 LED 已由既有初始化代码配置，不要重复修改 GPIO 初始化：
 
-  去掉前导 `00` 后是 CRC 正确的完整 `0x02` 响应（CRC 为 `22 7A`）。说明至少一次异常字节进入了 USART2 的 DMA 接收窗口，随后真实从机响应正确到达。
-- USB-TTL 监听 PA3 时有大量 `00`/偶发杂字节。发送期间 `RSE=1` 会使 SP3485 `RO` 高阻；无 PA1 时间对齐的 USB 字节流不能证明这些字节被 STM32 接收。PA3 Pull-up 已启用，但 USB 探头自身偏置仍可能把高阻状态解码为 `00`。
-- 仅加入 UART1 调试打印有时改善、但不稳定；单纯增加设备间延时无效。不要把打印或延时当成修复。
-- 数据手册的 60/120 ns 时序远小于软件从 PA1 写入到启动 DMA 的时间，因此尚无证据支持加入毫秒级“收发器稳定延时”。
+| LED | 引脚/名称 | 含义 |
+|---|---|---|
+| LED1 | PB5 / `LED_RED` | 固件运行心跳 |
+| LED2 | PB4 / `LED_YELLOW` | Flash Outbox 扫描、写入或错误状态 |
+| LED3 | PB3 / `LED_GREEN` | ESPLink 链路状态；连续三闪代表重传/失败诊断 |
 
-## 8. 下一步要做什么
+这些 LED 仅用于本次联调，后续产品化前应重新评估其状态定义。
 
-1. 保持当前临时诊断，收集包含失败前后的 `status/rx_len/uart_err/frame` 日志；完成后关闭 UART1 文本输出。
-2. 用逻辑分析仪/示波器**同步**采集 PA1(RSE)、PA2(DI)、PA3(RO)，最好加 A-B 差分；以 PA1 下降沿触发。仅分析 PA1 已低后的 PA3。
-3. 若 PA1 低后仍先出现完整伪 `0x00` 或停止位低，记录其相对 PA1 的时间与 A-B/RO 波形；据此再决定是否修改“切接收后的清标志/启动 DMA”顺序。不要先盲改协议、超时或轮询策略。
-4. 修复后验证两个从机同时接入，连续 1 小时：均成功、无 FE、无超时、无 CRC/长度错误；再继续 ESPLink 实机联调和 MQTT。
+## 7. LVGL 下一阶段：先分析与确认
 
-## 9. 约束与注意事项
+尚未确认显示控制器、总线、触摸输入、LVGL 版本/移植状态，以及 UI 页面和数据来源。新对话应按以下顺序推进，**先阅读代码和提问，不修改代码**：
 
-- 新 agent 必须先阅读本文件和相关源码；**用户未明确授权前，只分析和逐项提问，不直接改代码。**
-- 使用 `apply_patch`；保留用户已有改动。不要 `git reset --hard`、`git checkout --` 等破坏性操作。
-- 不破坏 CubeMX 结构；生成文件手写内容放 USER CODE 区或独立模块。PA1 极性已验证，禁止反转。
-- UART ISR/回调只能记录状态并通知任务：禁止打印、解析协议或 Flash 操作。
-- Modbus 不等待网络；Flash 仅由 Outbox 任务独占；ESPLink 仅由 ESPLink 任务管理。不要把 ESP-IDF 文件加入 STM32 CMake 目标。
-- 当前工作区有用户改动：`Core/Src/usart.c`、`iotgateway.ioc`、`Modbus/modbus.c`；不要覆盖。`.codex_pdf_deps/` 是会话为只读 PDF 解析临时安装的依赖，不属于产品源码。
+1. 阅读本文件，并检查 STM32 工程中已存在的 LVGL、显示、触摸、DMA、FreeRTOS 及板级驱动代码。
+2. 向用户逐项确认硬件型号与接线、显示分辨率/方向、背光、触摸方案、目标 LVGL 版本、刷新性能要求。
+3. 确认 UI 目标：需要的页面、显示字段、告警/联网状态、交互方式、页面切换和数据刷新周期。
+4. 明确界面从哪些现有任务/消息获得数据；不得让 UI 阻塞 Modbus、Flash、ESPLink 或中断。
+5. 给出分阶段实施方案、涉及文件和验证方法，获得明确授权后再改代码。
 
-## 给下一位 agent 的一句话
+## 8. 通用约束
 
-先理解 STM32F411 的 SP3485 RS485/Modbus（PA1 合并 DE+/RE、USART2 DMA/IDLE）与 Flash/ESPLink 分层；当前要用同步 PA1/PA2/PA3/A-B 波形和失败日志确认“前导伪 00 / FE”进入 DMA 的根因，未经用户明确授权不得修改源码。
+- 保留工作区内已有的用户修改；不得使用 `git reset --hard`、`git checkout --` 等会覆盖修改的命令。
+- 不破坏 CubeMX 结构；生成文件只能手写 `USER CODE` 区或独立模块。
+- 不要把 ESP-IDF 源文件加入 STM32 CMake 目标。
+- MQTT 下行命令、OTA 和 MQTT 故障修复均不属于当前 LVGL 阶段，除非用户重新明确授权。
+
+## 给下一个对话的一句话
+
+请先阅读 `PROJECT_CONTEXT.md`，理解现有 STM32 Modbus→Flash Outbox→ESPLink→ESP32 的可靠分层；现在开始 LVGL 开发，请先检查已有显示/LVGL/触摸代码，并逐项向我确认硬件、页面、交互与数据边界，未经我明确授权不要修改代码，暂时忽略 MQTT 问题。

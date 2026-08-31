@@ -12,4 +12,5 @@ target_link_libraries(flash_driver
     PUBLIC
         stm32cubemx
         esp_link
+        led_diagnostic
 )
