@@ -14,8 +14,10 @@ build.ninja
 .ninja_log
 Testing/
 
-# Example files
+# Custom files
 example/
+lvgl/
+Demo_STM32F103RCT6_Hardware_SPI/
 
 # Firmware build artifacts
 *.elf

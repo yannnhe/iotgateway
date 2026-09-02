@@ -28,7 +28,6 @@
 #include "modbus.h"
 #include "ESPLink.h"
 #include "flash.h"
-#include "led_diagnostic.h"
 
 /* USER CODE END Includes */
 
@@ -92,17 +91,8 @@ return 0;
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-  LedDiagnostic_Init();
-  if (!ESPLink_Init(0U))
-  {
-    LedDiagnostic_EspLinkInitFailed();
-    Error_Handler();
-  }
-  if (!Flash_OutboxInit(ESPLink_GetBootId()))
-  {
-    LedDiagnostic_FlashInitFailed();
-    Error_Handler();
-  }
+  if (!ESPLink_Init(0U)) Error_Handler();
+  if (!Flash_OutboxInit(ESPLink_GetBootId())) Error_Handler(); // 进行 Flash Outbox 的启动恢复扫描
   Modbus_Init();
   /* USER CODE END Init */
 
@@ -130,7 +120,6 @@ void MX_FREERTOS_Init(void) {
   if (xTaskCreate(Modbus, "SensorTask", 512U, NULL, (UBaseType_t)(osPriorityNormal + 1), NULL) != pdPASS)Error_Handler();
   if (xTaskCreate(Flash_OutboxTask, "FlashOutbox", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
   if (xTaskCreate(ESPLink_Task, "ESPLink", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
-  if (!LedDiagnostic_StartTask()) Error_Handler();
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */

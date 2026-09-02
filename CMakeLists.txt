@@ -38,8 +38,6 @@ add_executable(${CMAKE_PROJECT_NAME})
 add_subdirectory(cmake/stm32cubemx)
 
 # Add application modules
-
-add_subdirectory(Diagnostics)
 add_subdirectory(ESPlink)
 add_subdirectory(Flash)
 add_subdirectory(Modbus)
@@ -71,7 +69,6 @@ list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
     modbus
-    led_diagnostic
 
     # Add user defined libraries
 )

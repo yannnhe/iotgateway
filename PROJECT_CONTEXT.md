@@ -1,96 +1,87 @@
-# IoT Gateway — 项目上下文
+# IoT Gateway 项目上下文
 
-## 1. 项目目标与当前边界
+## 1. 项目目标
 
-本项目把现场 Modbus 传感器数据可靠地上送至云端：
+将 STM32F411 采集的 RS485/Modbus 传感器数据可靠上报至云端：
 
-```text
-STM32F411（RS485/Modbus 采集）
-  → P25Q64 Flash Outbox（掉电可恢复的本地队列）
-  → ESPLink（STM32 ↔ ESP32-C3：UART/COBS/CRC16）
-  → ESP32-C3 uart_link 队列
-  → Wi-Fi / MQTT 上行
-```
+`Modbus → STM32 Flash Outbox → ESPLink(UART/COBS/CRC16) → ESP32-C3 Wi-Fi/MQTT`
 
-当前 MQTT 上行最小闭环已经实现并能够上传数据，但有待联调的“上传一段时间后停止、STM32 绿灯连续三闪”问题。本阶段暂时搁置 MQTT，下一项工作是 **LVGL 的显示/交互开发**；未经用户明确授权，不要直接修改 LVGL 或其他代码。
+可靠性边界：仅在 MQTT QoS 1 收到 Broker `PUBACK` 后，ESP32 才发 `CLOUD_ACK`；STM32 收到该帧后才把 Flash 记录标记为已上云。
 
 ## 2. 当前目录结构
 
 ```text
-Core/                    STM32 CubeMX 初始化、FreeRTOS 与应用任务
-Modbus/                  USART2 + SP3485 Modbus 主站
-Flash/                   P25Q64 驱动与持久化 Outbox
-ESPLink/                 STM32 ↔ ESP32 UART 可靠传输协议
-ESP32C3/                 独立 ESP-IDF 工程
-  components/network/    Wi-Fi STA、网络事件和自动重连
-  components/uart_link/  ESP 侧 UART 协议、上行队列、CLOUD_ACK
-  components/mqtt_uplink/MQTT 上行组件
-  main/                  ESP32 启动顺序
-cmake/                   STM32 CMake 工具链
+Core/                 STM32 CubeMX、FreeRTOS 与应用任务
+Modbus/               RS485/Modbus 主站
+Flash/                P25Q64 驱动与掉电可恢复 Outbox
+ESPLink/              STM32 侧 UART 可靠传输协议
+ESP32C3/              独立 ESP-IDF 工程
+  components/network/ Wi-Fi STA、网络事件、自动重连
+  components/uart_link/ ESPLink ESP 侧、UART 队列、ACK
+  components/mqtt_uplink/ MQTT 上行组件
+  main/               ESP32 启动流程
+cmake/                STM32 CMake 工具链
 ```
 
 ## 3. 已完成的功能
 
-- **RS485 / Modbus：**STM32 以 USART2（PA2/PA3，9600-8N1）和 SP3485（PA1 控制 DE+/RE）轮询传感器。RX 使用 DMA + IDLE。
-- **传感器数据：**每轮读取地址 `0x01` 的温湿度（寄存器 `0x0001`，2 个）和地址 `0x02` 的光照（寄存器 `0x0002`，2 个），以 `valid_mask` 标记本轮有效字段；当前轮询间隔约 800 ms。
-- **Flash Outbox：**P25Q64 中使用 64 B 固定记录，支持掉电启动全量扫描恢复、重发、云端确认和扇区回收。Outbox 区域为 `0x100000–0x7FFFFF`（7 MiB）；日志区为 `0x000000–0x0FFFFF`（1 MiB）。状态遵循 NOR Flash 仅能由 1 写为 0：`0xFF` 空、`0xFE` 已提交、`0xFC` 已云端确认。
-- **ESPLink：**COBS 编码加 `0x00` 分帧、CRC-16/CCITT-FALSE 校验，具备 `HELLO`、`SENSOR_DATA`、`LINK_ACK`、`CLOUD_ACK` 及重传机制。
-- **ESP32-C3：**Wi-Fi STA 自动重连、UART1 链路和上行队列均已实现。
-- **MQTT 上行：**已通过 ESP-IDF `esp-mqtt`（受管依赖 `espressif/mqtt 1.1.0`）实现。数据以 JSON、QoS 1、retain=false、MQTT 3.1.1、Clean Session 上报；连接断开会自动重连。`dependencies.lock` 已生成。
+- STM32：Modbus 轮询、P25Q64 Flash Outbox、启动全量扫描/补发/云确认回收。
+- ESPLink：COBS + `0x00` 分帧 + CRC-16/CCITT-FALSE；`HELLO`、`SENSOR_DATA`、`LINK_ACK`、`CLOUD_ACK`。
+- ESP32：Wi-Fi 自动重连、UART1 上行队列、MQTT JSON 上报。
+- MQTT：ESP-IDF `esp-mqtt`，MQTT 3.1.1、QoS 1、retain=false、自动重连；`PUBACK → CLOUD_ACK` 映射已实现。
+- 已使用局域网自建 Mosquitto 完成端到端稳定验证：`SENSOR_DATA → LINK_ACK → MQTT QoS 1 PUBACK → CLOUD_ACK → STM32 Flash 回收` 正常，当前 MQTT 问题已解决。
+- 已修复 STM32 USART1 Receive-to-Idle 启动竞争：必须先在 `ESPLink_Task()` 建立 `s_task_handle`，随后调用 `ESPLink_StartReceive()`；不得把该调用移回 `ESPLink_Init()`。
+- 先前的 USART6/PA11 临时日志、LED/IRQ 诊断改动已由用户撤销；它们不是当前运行时依赖。
+- 外接 P25Q64 提供编译期开关 `FLASH_ERASE_CHIP_ON_BOOT`（默认 `0U`）。设为 `1U` 时，每次 STM32 启动都会擦除完整 8 MiB Flash（日志区与 Outbox），仅用于调试/产测。
 
-## 4. 可靠性确认边界（必须保持）
+## 4. 当前状态
 
-- `LINK_ACK` 只表示 ESP32 已在本地接收 ESPLink 数据，**不能**据此回收 STM32 Flash 记录。
-- 仅当 MQTT broker 对对应 QoS 1 消息返回 `PUBACK` 后，ESP32 才可向 STM32 发送 `CLOUD_ACK`；收到该 `CLOUD_ACK` 后，Flash Outbox 才能标记记录为已确认并回收。
-- STM32 UART 连线：`PA9/TX → ESP GPIO20/RX`，`PA10/RX ← ESP GPIO21/TX`，115200-8N1、共地、无硬件流控。
-- UART ISR/回调只记录状态并通知任务；禁止在 ISR 中打印、解析协议或操作 Flash。Flash 仅由 Outbox 任务独占，ESPLink 仅由 ESPLink 任务管理，Modbus 不能等待网络。
+MQTT/ESPLink 上行闭环已完成并稳定。暂不做 MQTT 下行、OTA 或 LVGL。后续改动应以清理临时诊断、保持可靠性修复和优化 Flash Outbox 扫描为主。
 
-## 5. MQTT 现状（暂不继续开发）
+## 5. 关键技术
 
-组件文件：
+- STM32 USART1 ↔ ESP32 UART1：STM32 PA9/TX → ESP GPIO20/RX；STM32 PA10/RX ← ESP GPIO21/TX；115200-8N1、共地、无硬件流控。
+- Flash Outbox 记录 64 B，区域 `0x100000–0x7FFFFF`（7 MiB）；状态：`0xFF` 空、`0xFE` 已提交、`0xFC` 已云确认。
+- MQTT JSON：`boot_id`、`record_id`、`uptime_ms`、`temperature`、`humidity`、`illuminance`、`valid_mask`。
+- MQTT 通过 `esp_mqtt_client_enqueue(... qos=1, retain=false, store=true)` 异步发送；STM32 Flash 是唯一跨掉电持久化来源。
+
+## 6. 重要文件说明
 
 | 文件 | 作用 |
 |---|---|
-| `ESP32C3/components/mqtt_uplink/mqtt_uplink.c` | MQTT 连接、JSON 组包、QoS 1 发布、PUBACK 与 CLOUD_ACK 对应 |
-| `ESP32C3/components/mqtt_uplink/include/mqtt_uplink.h` | MQTT 上行组件接口 |
-| `ESP32C3/components/mqtt_uplink/CMakeLists.txt` | 组件构建声明 |
-| `ESP32C3/components/mqtt_uplink/Kconfig.projbuild` | Broker URI、巴法 UID（Client ID）、上报 topic、keepalive 等私密/部署配置 |
-| `ESP32C3/components/mqtt_uplink/idf_component.yml` | `espressif/mqtt` 受管依赖 |
+| `ESPLink/ESPLink.c` | STM32 协议状态机、`LINK_ACK` 超时和三次重传（300 ms 超时，100/250/500 ms 退避）；Rx DMA 必须在 ESPLink 任务句柄建立后启动 |
+| `Flash/flash.c` | Outbox 写入、每秒补发一条、`CLOUD_ACK` 后标记回收；`FLASH_ERASE_CHIP_ON_BOOT` 开启时全片擦除后跳过恢复扫描 |
+| `ESP32C3/components/uart_link/uart_link.c` | ESP32 帧收发、去重、ACK 排队；初始化会记录 ESP 本机 `boot_id` |
+| `ESP32C3/components/mqtt_uplink/mqtt_uplink.c` | JSON、QoS 1、pending 映射、`PUBACK → CLOUD_ACK` |
+| `ESP32C3/components/mqtt_uplink/Kconfig.projbuild` | Broker URI、Client ID/UID、topic、keepalive 等私密部署配置 |
+| `ESP32C3/sdkconfig` | 当前临时允许 DEBUG 级日志 |
 
-- Broker、UID、topic 等部署参数必须保留在 Kconfig / `sdkconfig`，不得硬编码或在回复中重复泄露。
-- 上报 JSON 字段为：`boot_id`、`record_id`、`uptime_ms`、`temperature`、`humidity`、`illuminance`、`valid_mask`。
-- 发布使用 `esp_mqtt_client_enqueue(..., qos=1, retain=false, store=true)`，网络发送由 esp-mqtt 内部任务异步完成；STM32 Flash Outbox 才是跨掉电持久化来源。
-- 已知联调问题：运行一段时间后云端更新停止，同时 STM32 绿灯连续三闪。三闪由 `LedDiagnostic_EspLinkRetry()` 表示 `LINK_ACK` 超时/失败或 ESP32 回复 `LINK_ACK result=1`。最可能路径是 MQTT `PUBACK` 未持续释放 `s_pending[16]`，导致 MQTT 不再消费 UART 上行队列，`uart_link` 的 16 项队列满并对 STM32 返回失败。需结合 ESP32 故障前后日志确认 PUBACK、断连或 esp-mqtt outbox 状态；在有日志结论前不要武断改协议。
+## 7. 已知问题与注意事项
 
-## 6. 临时 LED 联调指示（STM32，低电平点亮）
+- 原先“ESP32 已获 PUBACK、STM32 未收到 LINK_ACK/CLOUD_ACK”的故障已解决。根因是首个 USART1 RxEvent 可能发生在 ESPLink 任务句柄建立前，通知丢失后 Rx DMA 未重启。
+- `ESPLink_StartReceive()` 的位置是功能性修复，不是临时诊断代码：保留在 `ESPLink_Task()` 的 `s_task_handle = xTaskGetCurrentTaskHandle();` 之后。
+- 公共 `test.mosquitto.org` 曾表现出 PUBACK 延迟/连接挂起；局域网自建 Mosquitto 已稳定。生产环境应使用受控 Broker，不应以公共测试 Broker 的时延作为协议正确性依据。
+- MQTTX 绝不能和 ESP32 使用相同 Client ID，否则会互相踢线、周期断开。
+- `Duplicate SENSOR_DATA` 是 ESPLink 重传，不是 MQTT 重复上报；ESP32 会去重并重发 ACK，正常不会重复 MQTT 发布。
+- `CLOUD_ACK queued` 仅表示 ESP32 已入 UART 发送队列，不等于 STM32 已接收；本项目现已通过 STM32 Flash 回收验证完整闭环。
+- 当前 `Flash_ReplayOne()` 仍可能在未找到待补发记录时一次扫描完整个 7 MiB Outbox，造成 LED/低优先级日志被延后。此为独立的 Flash 性能/调度风险，尚未作为最终改动保留。
 
-三颗 LED 已由既有初始化代码配置，不要重复修改 GPIO 初始化：
+## 8. 后续建议
 
-| LED | 引脚/名称 | 含义 |
-|---|---|---|
-| LED1 | PB5 / `LED_RED` | 固件运行心跳 |
-| LED2 | PB4 / `LED_YELLOW` | Flash Outbox 扫描、写入或错误状态 |
-| LED3 | PB3 / `LED_GREEN` | ESPLink 链路状态；连续三闪代表重传/失败诊断 |
+1. 清理临时诊断代码时，保留 USART1 接收启动顺序修复。
+2. 将 `Flash_ReplayOne()` 改为有界、可让出 CPU 的分片扫描；无未确认记录时应跳过全区扫描。
+3. 日常构建保持 `FLASH_ERASE_CHIP_ON_BOOT=0U`；仅在明确需要每次启动清空外接 8 MiB Flash 的测试中设为 `1U` 并重新构建。
+4. 如更换 Broker 或网络环境，重新执行同一 `(boot_id, record_id)` 的 ACK 闭环抽样验证。
 
-这些 LED 仅用于本次联调，后续产品化前应重新评估其状态定义。
+## 9. 不能改动/需要注意的约束
 
-## 7. LVGL 下一阶段：先分析与确认
-
-尚未确认显示控制器、总线、触摸输入、LVGL 版本/移植状态，以及 UI 页面和数据来源。新对话应按以下顺序推进，**先阅读代码和提问，不修改代码**：
-
-1. 阅读本文件，并检查 STM32 工程中已存在的 LVGL、显示、触摸、DMA、FreeRTOS 及板级驱动代码。
-2. 向用户逐项确认硬件型号与接线、显示分辨率/方向、背光、触摸方案、目标 LVGL 版本、刷新性能要求。
-3. 确认 UI 目标：需要的页面、显示字段、告警/联网状态、交互方式、页面切换和数据刷新周期。
-4. 明确界面从哪些现有任务/消息获得数据；不得让 UI 阻塞 Modbus、Flash、ESPLink 或中断。
-5. 给出分阶段实施方案、涉及文件和验证方法，获得明确授权后再改代码。
-
-## 8. 通用约束
-
-- 保留工作区内已有的用户修改；不得使用 `git reset --hard`、`git checkout --` 等会覆盖修改的命令。
-- 不破坏 CubeMX 结构；生成文件只能手写 `USER CODE` 区或独立模块。
-- 不要把 ESP-IDF 源文件加入 STM32 CMake 目标。
-- MQTT 下行命令、OTA 和 MQTT 故障修复均不属于当前 LVGL 阶段，除非用户重新明确授权。
+- 先阅读本文件和相关源码、说明结论；未经用户明确授权不得直接修改代码或协议。
+- 不覆盖现有用户改动；禁止 `git reset --hard`、`git checkout --` 等破坏性操作。
+- CubeMX 生成文件仅修改 `USER CODE` 区或独立模块；不重复初始化 LED GPIO。
+- UART ISR/回调只做通知/状态记录，不打印、解析协议或操作 Flash；Flash 仅由 Outbox 任务操作。
+- Broker URI、用户名/密码、UID、topic 等仅保留在 Kconfig/`sdkconfig`，不硬编码或在回复中泄露。
+- 临时 DEBUG 日志可用于联调；故障定位完成后应回收敏感/高频日志。
 
 ## 给下一个对话的一句话
 
-请先阅读 `PROJECT_CONTEXT.md`，理解现有 STM32 Modbus→Flash Outbox→ESPLink→ESP32 的可靠分层；现在开始 LVGL 开发，请先检查已有显示/LVGL/触摸代码，并逐项向我确认硬件、页面、交互与数据边界，未经我明确授权不要修改代码，暂时忽略 MQTT 问题。
+请先阅读 `PROJECT_CONTEXT.md`：MQTT/ESPLink 端到端 QoS 1 ACK 闭环已在局域网 Mosquitto 验证完成；保留 `ESPLink_Task()` 中先建立任务句柄、后启动 USART1 Rx DMA 的修复。关注后续 Flash Outbox 扫描调度优化，未经用户明确授权不要修改代码。

@@ -67,6 +67,7 @@ static QueueHandle_t s_uart_event_queue;
 static QueueHandle_t s_tx_queue;
 static QueueHandle_t s_uplink_queue;
 
+static const char *TAG = "uart_uplink";
 static uint16_t s_sequence;                                         // 本端每发送一帧递增的 16 位序号                                
 static uint32_t s_boot_id;                                          // ESP 本次启动随机生成的 32 位标识
 static bool s_link_online;                                          // 链接状态
@@ -140,6 +141,7 @@ esp_err_t uart_link_init(void)
     if (s_boot_id == 0U) {
         s_boot_id = 1U;
     }
+    ESP_LOGI(TAG, "ESPLink local boot_id=%" PRIu32, s_boot_id);
     s_sequence = (uint16_t)s_boot_id;
 
     // 注册网络事件处理函数

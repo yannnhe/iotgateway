@@ -11,7 +11,7 @@
 
 #define MODBUS_FUNCTION_READ_HOLDING_REGISTERS   0x03U
 #define MODBUS_RESPONSE_TIMEOUT_MS               100U
-#define MODBUS_POLL_INTERVAL_MS                  800U
+#define MODBUS_POLL_INTERVAL_MS                  10000U
 #define MODBUS_MAX_REGISTERS                     8U
 #define MODBUS_RX_BUFFER_SIZE                    32U
 
