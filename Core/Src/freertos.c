@@ -28,6 +28,7 @@
 #include "modbus.h"
 #include "ESPLink.h"
 #include "flash.h"
+#include "ui_app.h"
 
 /* USER CODE END Includes */
 
@@ -93,6 +94,7 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
   if (!ESPLink_Init(0U)) Error_Handler();
   if (!Flash_OutboxInit(ESPLink_GetBootId())) Error_Handler(); // 进行 Flash Outbox 的启动恢复扫描
+  (void)Flash_LogSubmit(FLASH_LOG_EVENT_SYSTEM_BOOT, 0U, 0U);
   Modbus_Init();
   /* USER CODE END Init */
 
@@ -120,6 +122,7 @@ void MX_FREERTOS_Init(void) {
   if (xTaskCreate(Modbus, "SensorTask", 512U, NULL, (UBaseType_t)(osPriorityNormal + 1), NULL) != pdPASS)Error_Handler();
   if (xTaskCreate(Flash_OutboxTask, "FlashOutbox", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
   if (xTaskCreate(ESPLink_Task, "ESPLink", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
+  if (xTaskCreate(UiApp_Task, "UI", 1536U, NULL, (UBaseType_t)osPriorityNormal, NULL) != pdPASS) Error_Handler();
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */

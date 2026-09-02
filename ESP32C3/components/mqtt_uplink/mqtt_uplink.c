@@ -133,12 +133,15 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t event_base, 
     case MQTT_EVENT_CONNECTED:
         s_connected = true;
         uart_link_set_mqtt_connected(true);
+        (void)uart_link_report_log(UART_LINK_LOG_MQTT_CONNECTED, 0U);
         ESP_LOGI(TAG, "Connected to MQTT broker");
         break;
 
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
         uart_link_set_mqtt_connected(false);
+        (void)uart_link_report_log(UART_LINK_LOG_MQTT_DISCONNECTED, 0U);
+        (void)uart_link_report_log(UART_LINK_LOG_MQTT_RECONNECTING, 0U);
         ESP_LOGW(TAG, "Disconnected from MQTT broker; automatic reconnect remains enabled");
         break;
 
@@ -147,13 +150,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t event_base, 
 
         if (take_published_sensor(event->msg_id, &sensor)) {
             esp_err_t err = uart_link_acknowledge_cloud(sensor.boot_id, sensor.record_id); // 发送 CLOUD_ACK
-            if (err == ESP_OK) ESP_LOGI(TAG, "Broker PUBACK: boot_id=%" PRIu32 ", record_id=%" PRIu32, sensor.boot_id, sensor.record_id);
+            if (err == ESP_OK) {
+                (void)uart_link_report_log(UART_LINK_LOG_MQTT_PUBACK, sensor.record_id);
+                ESP_LOGI(TAG, "Broker PUBACK: boot_id=%" PRIu32 ", record_id=%" PRIu32, sensor.boot_id, sensor.record_id);
+            }
             else ESP_LOGW(TAG, "PUBACK cannot be relayed to STM32: %s", esp_err_to_name(err));
         }
         break;
     }
 
     case MQTT_EVENT_ERROR:
+        (void)uart_link_report_log(UART_LINK_LOG_MQTT_PUBLISH_FAILED, 0U);
         ESP_LOGW(TAG, "MQTT transport error");
         break;
 

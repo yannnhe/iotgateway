@@ -40,6 +40,7 @@
 #define UART_LINK_MSG_LINK_ACK             0x11U
 #define UART_LINK_MSG_CLOUD_ACK            0x12U
 #define UART_LINK_MSG_NETWORK_STATUS       0x13U
+#define UART_LINK_MSG_LOG_EVENT             0x14U
 
 // 角色与能力定义
 #define UART_LINK_ROLE_ESP32               0x02U                                 // ESP32 角色
@@ -109,6 +110,16 @@ static void network_event_handler(void *handler_arg, esp_event_base_t event_base
 static void uart_rx_task(void *argument);
 static void uart_tx_task(void *argument);
 static void uart_status_task(void *argument);
+
+esp_err_t uart_link_report_log(uart_link_log_event_t event, uint32_t argument)
+{
+    uint8_t payload[5];
+
+    if (s_tx_queue == NULL) return ESP_ERR_INVALID_STATE;
+    payload[0] = (uint8_t)event;
+    write_u32_le(&payload[1], argument);
+    return queue_frame(UART_LINK_MSG_LOG_EVENT, 0U, payload, sizeof(payload));
+}
 
 esp_err_t uart_link_init(void)
 {   

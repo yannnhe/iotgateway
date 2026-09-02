@@ -46,6 +46,10 @@ static volatile bool s_uart_error;
 static TaskHandle_t s_sensor_task_handle;
 static uint32_t s_sequence;
 static SensorData_t s_latest_data;
+static SensorData_t s_published_data;
+static bool s_latest_data_available;
+static bool s_temp_humi_available = true;
+static bool s_light_available = true;
 
 // 辅助函数声明
 static uint16_t Modbus_Crc16(const uint8_t *data, uint16_t length);
@@ -60,7 +64,21 @@ void Modbus_Init(void)
     if (sensor_data_queue == NULL) Error_Handler();
 
     memset(&s_latest_data, 0, sizeof(s_latest_data));
+    memset(&s_published_data, 0, sizeof(s_published_data));
+    s_latest_data_available = false;
     Modbus_SetReceiveMode();
+}
+
+bool Modbus_GetLatestData(SensorData_t *data)
+{
+    bool available;
+
+    if (data == NULL) return false;
+    taskENTER_CRITICAL();
+    available = s_latest_data_available;
+    if (available) *data = s_published_data;
+    taskEXIT_CRITICAL();
+    return available;
 }
 
 void Modbus(void *argument)
@@ -85,22 +103,36 @@ void Modbus(void *argument)
         device1_status = Modbus_ReadHoldingRegisters(&s_devices[0], registers);
         if (device1_status == MODBUS_STATUS_OK)
         {
+            if (!s_temp_humi_available) (void)Flash_LogSubmit(FLASH_LOG_EVENT_MODBUS_TEMP_HUMI_RECOVERED, 0U, 0U);
+            s_temp_humi_available = true;
             s_devices[0].consecutive_errors = 0U;
             s_latest_data.temperature = (float)registers[0] / 10.0f;
             s_latest_data.humidity = (float)registers[1] / 10.0f;
             s_latest_data.valid_mask |= SENSOR_VALID_TEMP_HUMI;
         }
-        else s_devices[0].consecutive_errors++;
+        else
+        {
+            if (s_temp_humi_available) (void)Flash_LogSubmit(FLASH_LOG_EVENT_MODBUS_TEMP_HUMI_FAILED, 0U, 0U);
+            s_temp_humi_available = false;
+            s_devices[0].consecutive_errors++;
+        }
 
         memset(registers, 0, sizeof(registers));
         device2_status = Modbus_ReadHoldingRegisters(&s_devices[1], registers);
         if (device2_status == MODBUS_STATUS_OK)
         {
+            if (!s_light_available) (void)Flash_LogSubmit(FLASH_LOG_EVENT_MODBUS_LIGHT_RECOVERED, 0U, 0U);
+            s_light_available = true;
             s_devices[1].consecutive_errors = 0U;
             s_latest_data.illuminance = (float)(((uint32_t)registers[0] << 16) | registers[1]) / 1000.0f;
             s_latest_data.valid_mask |= SENSOR_VALID_LIGHT;
         }
-        else s_devices[1].consecutive_errors++;
+        else
+        {
+            if (s_light_available) (void)Flash_LogSubmit(FLASH_LOG_EVENT_MODBUS_LIGHT_FAILED, 0U, 0U);
+            s_light_available = false;
+            s_devices[1].consecutive_errors++;
+        }
 
         (void)xQueueOverwrite(sensor_data_queue, &s_latest_data);
 
@@ -114,6 +146,11 @@ void Modbus(void *argument)
             outbox_sample.valid_mask = s_latest_data.valid_mask;
             (void)Flash_OutboxSubmit(&outbox_sample, pdMS_TO_TICKS(20U));
         }
+
+        taskENTER_CRITICAL();
+        s_published_data = s_latest_data;
+        s_latest_data_available = true;
+        taskEXIT_CRITICAL();
 
         vTaskDelay(pdMS_TO_TICKS(MODBUS_POLL_INTERVAL_MS));
     }

@@ -22,9 +22,9 @@
 
 // 日志记录相关
 #define FLASH_LOG_MAGIC                    0x474F4C49UL // 日志记录魔数
-#define FLASH_LOG_EVENT_OUTBOX_OVERWRITE   0x01U        // Outbox 事件重写日志记录状态
 #define FLASH_LOG_RECORD_SIZE              32U          // 每条日志记录固定 32 字节
 #define FLASH_LOG_SLOT_COUNT               (FLASH_LOG_REGION_SIZE / FLASH_LOG_RECORD_SIZE) // 1 MiB 日志区总共可容纳的记录数
+#define FLASH_LOG_CACHE_LENGTH             10U
 
 typedef struct __attribute__((packed)) // 禁止编译器插入额外对齐字节
 {
@@ -52,7 +52,8 @@ typedef struct __attribute__((packed)) // 禁止编译器插入额外对齐字�
 typedef enum
 {
     FLASH_EVENT_SAMPLE,
-    FLASH_EVENT_CLOUD_ACK
+    FLASH_EVENT_CLOUD_ACK,
+    FLASH_EVENT_LOG
 } FlashEventType_t; // Flash 事件类型枚举
 
 typedef struct
@@ -66,6 +67,7 @@ typedef struct
             uint32_t boot_id;
             uint32_t record_id;
         } cloud_ack;
+        FlashLogEntry_t log;
     } data;
 } FlashEvent_t; // Flash 事件结构体
 
@@ -80,6 +82,9 @@ static uint32_t s_next_record_id;       // 下一个 Outbox 记录 ID
 static uint32_t s_next_slot;            // 下一个 Outbox 记录存储位置
 static uint32_t s_replay_slot;          // 补发扫描时当前位置   
 static TickType_t s_last_replay_tick;   // 上一次补发尝试时间
+static uint32_t s_next_log_slot;        // 下一个日志记录存储位置
+static FlashLogEntry_t s_log_cache[FLASH_LOG_CACHE_LENGTH]; // 日志记录缓存
+static uint32_t s_log_cache_count;      // 日志记录缓存当前使用数量
 
 static uint16_t Flash_Crc16Ccitt(const uint8_t *data, uint32_t length);
 static uint16_t Flash_RecordCrc(const FlashStorageRecord_t *record);
@@ -92,6 +97,11 @@ static bool Flash_FindFreeSlot(uint32_t *slot);
 static bool Flash_ReclaimSector(uint32_t *slot);
 static bool Flash_MarkCloudAcked(uint32_t boot_id, uint32_t record_id);
 static void Flash_AppendOverwriteLog(uint32_t overwritten_record_id);
+static uint16_t Flash_LogRecordCrc(const FlashLogRecord_t *record);
+static bool Flash_IsValidLog(const FlashLogRecord_t *record);
+static void Flash_LogCacheInsert(FlashLogEventType_t type, uint32_t tick, uint32_t argument);
+static void Flash_LogScan(void);
+static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument);
 static void Flash_ReplayOne(void);
 
 bool Flash_OutboxInit(uint32_t boot_id)
@@ -110,6 +120,8 @@ bool Flash_OutboxInit(uint32_t boot_id)
     s_boot_id = boot_id;
     s_next_slot = 0U;
     s_replay_slot = 0U;
+    s_next_log_slot = 0U;
+    s_log_cache_count = 0U;
 
 #if FLASH_ERASE_CHIP_ON_BOOT
     /* 全片擦除后所有槽位均为空：无需再读取 7 MiB Outbox 做恢复扫描。 */
@@ -134,6 +146,8 @@ bool Flash_OutboxInit(uint32_t boot_id)
             have_record = true;
         }
     }
+
+    Flash_LogScan(); // 扫描日志记录
 
     // 恢复下一条业务记录号
     s_next_record_id = have_record ? (max_record_id + 1U) : 1U;
@@ -161,6 +175,32 @@ BaseType_t Flash_OutboxAcknowledgeCloud(uint32_t boot_id, uint32_t record_id, Ti
     event.data.cloud_ack.boot_id = boot_id;
     event.data.cloud_ack.record_id = record_id;
     return xQueueSend(s_event_queue, &event, wait_ticks);
+}
+
+// 由 UI 日志页调用，提交日志记录到 Outbox 队列
+BaseType_t Flash_LogSubmit(FlashLogEventType_t type, uint32_t argument, TickType_t wait_ticks)
+{
+    FlashEvent_t event;
+
+    if (s_event_queue == NULL) return pdFAIL;
+    event.type = FLASH_EVENT_LOG;
+    event.data.log.tick = HAL_GetTick();
+    event.data.log.type = type;
+    event.data.log.argument = argument;
+    return xQueueSend(s_event_queue, &event, wait_ticks);
+}
+
+// 从日志缓存中获取最新的日志记录，最多返回 capacity 条
+uint32_t Flash_LogGetLatest(FlashLogEntry_t *entries, uint32_t capacity)
+{
+    uint32_t count;
+
+    if ((entries == NULL) || (capacity == 0U)) return 0U;
+    taskENTER_CRITICAL();
+    count = s_log_cache_count < capacity ? s_log_cache_count : capacity;
+    memcpy(entries, s_log_cache, count * sizeof(entries[0]));
+    taskEXIT_CRITICAL();
+    return count;
 }
 
 // Outbox 任务，负责处理传感器采样数据和云确认数据
@@ -194,10 +234,18 @@ void Flash_OutboxTask(void *argument)
                     s_next_slot = (slot + 1U) % FLASH_OUTBOX_SLOT_COUNT;
                     (void)ESPLink_QueueSensor(&record, 0U); // 成功后投递给 ESPLink UART 队列
                 }
+                else // 写入 Flash 失败，记录日志
+                {
+                    Flash_AppendLog(FLASH_LOG_EVENT_OUTBOX_WRITE_FAILED, record.record_id);
+                }
             }
             else if (event.type == FLASH_EVENT_CLOUD_ACK) // 收到 CLOUD_ACK
             {
                 (void)Flash_MarkCloudAcked(event.data.cloud_ack.boot_id, event.data.cloud_ack.record_id);
+            }
+            else if (event.type == FLASH_EVENT_LOG) // 收到 LOG
+            {
+                Flash_AppendLog(event.data.log.type, event.data.log.argument);
             }
         }
 
@@ -453,41 +501,102 @@ static bool Flash_MarkCloudAcked(uint32_t boot_id, uint32_t record_id)
 // Outbox 满且必须覆盖最旧未上云数据时，向日志区追加事件
 static void Flash_AppendOverwriteLog(uint32_t overwritten_record_id)
 {
-    FlashLogRecord_t log_record;                            // 准备写入的新日志
-    FlashLogRecord_t verify;                                // 读取日志槽位时的临时变量
-    uint32_t slot;                                          // 日志槽位号
-    uint32_t address;                                       // 日志物理地址
-    uint8_t committed_state = FLASH_OUTBOX_STATE_COMMITTED; // 最终提交状态 0xFE
+    Flash_AppendLog(FLASH_LOG_EVENT_OUTBOX_OVERWRITE, overwritten_record_id);
+}
 
-    // 初始化日志记录为空白状态
-    memset(&log_record, 0xFF, sizeof(log_record));
+// 计算日志记录 CRC16
+static uint16_t Flash_LogRecordCrc(const FlashLogRecord_t *record)
+{
+    uint8_t data[15];
 
-    // 查找第一个空闲日志槽位
+    memcpy(&data[0], record, 5U);
+    memcpy(&data[5], ((const uint8_t *)record) + 6U, 10U);
+    return Flash_Crc16Ccitt(data, sizeof(data));
+}
+
+// 检查日志记录是否有效
+static bool Flash_IsValidLog(const FlashLogRecord_t *record)
+{
+    return (record->magic == FLASH_LOG_MAGIC) &&
+           (record->state == FLASH_OUTBOX_STATE_COMMITTED) &&
+           (record->event_type >= FLASH_LOG_EVENT_OUTBOX_OVERWRITE) &&
+           (record->event_type <= FLASH_LOG_EVENT_MQTT_PUBACK) &&
+           (record->crc16 == Flash_LogRecordCrc(record));
+}
+
+// 将一条日志插入 RAM 的“最近 10 条”缓存，并按最新在前维护顺序
+static void Flash_LogCacheInsert(FlashLogEventType_t type, uint32_t tick, uint32_t argument)
+{
+    uint32_t index;
+
+    taskENTER_CRITICAL();
+    if (s_log_cache_count < FLASH_LOG_CACHE_LENGTH) s_log_cache_count++;
+    for (index = s_log_cache_count - 1U; index > 0U; index--) s_log_cache[index] = s_log_cache[index - 1U];
+    s_log_cache[0].type = type;
+    s_log_cache[0].tick = tick;
+    s_log_cache[0].argument = argument;
+    taskEXIT_CRITICAL();
+}
+
+// STM32 启动时扫描 Flash 日志区，恢复日志写入位置和最近 10 条 RAM 缓存
+static void Flash_LogScan(void)
+{
+    FlashLogRecord_t record;
+    uint32_t slot;
+
     for (slot = 0U; slot < FLASH_LOG_SLOT_COUNT; slot++)
     {
-        address = FLASH_LOG_REGION_START + slot * FLASH_LOG_RECORD_SIZE;
-        SPI_FLASH_BufferRead((uint8_t *)&verify, address, sizeof(verify));
-        if (verify.state == FLASH_OUTBOX_STATE_ERASED) break;
+        SPI_FLASH_BufferRead((uint8_t *)&record,
+                             FLASH_LOG_REGION_START + slot * FLASH_LOG_RECORD_SIZE,
+                             sizeof(record));
+        if (record.state == FLASH_OUTBOX_STATE_ERASED)
+        {
+            s_next_log_slot = slot;
+            return;
+        }
+        if (Flash_IsValidLog(&record))
+        {
+            Flash_LogCacheInsert((FlashLogEventType_t)record.event_type,
+                                 record.tick, record.record_id);
+        }
     }
+    s_next_log_slot = FLASH_LOG_SLOT_COUNT;
+}
 
-    // 日志区写满时，擦除第一个日志扇区并从头复用
-    if (slot == FLASH_LOG_SLOT_COUNT)
+// 向日志区追加事件
+static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument)
+{
+    FlashLogRecord_t record;
+    uint8_t committed_state = FLASH_OUTBOX_STATE_COMMITTED;
+    uint32_t address;
+
+    // 如果日志区已满，则擦除日志区的第一个 4 KiB 扇区，重新从 0 写入
+    if (s_next_log_slot >= FLASH_LOG_SLOT_COUNT)
     {
         SPI_FLASH_SectorErase(FLASH_LOG_REGION_START);
-        slot = 0U;
+        s_next_log_slot = 0U;
     }
 
-    log_record.magic = FLASH_LOG_MAGIC;
-    log_record.event_type = FLASH_LOG_EVENT_OUTBOX_OVERWRITE;
-    log_record.state = FLASH_OUTBOX_STATE_ERASED;
-    log_record.tick = HAL_GetTick();
-    log_record.record_id = overwritten_record_id;
-    log_record.crc16 = Flash_Crc16Ccitt((const uint8_t *)&log_record, 16U);
-    address = FLASH_LOG_REGION_START + slot * FLASH_LOG_RECORD_SIZE;
-    
-    // 首先写入整条 32 字节记录，state 仍是 0xFF；确认写入完成后，仅将偏移 5 的状态字节写为 0xFE，表示日志已提交
-    SPI_FLASH_BufferWrite((const uint8_t *)&log_record, address, sizeof(log_record));
+    memset(&record, 0xFF, sizeof(record));
+    record.magic = FLASH_LOG_MAGIC;
+    record.event_type = (uint8_t)type;
+    record.state = FLASH_OUTBOX_STATE_ERASED;
+    record.tick = HAL_GetTick();
+    record.record_id = argument;
+    record.crc16 = Flash_LogRecordCrc(&record);
+    address = FLASH_LOG_REGION_START + s_next_log_slot * FLASH_LOG_RECORD_SIZE;
+
+    // 断电保护：先写入内容，再写入状态字节
+    SPI_FLASH_BufferWrite((const uint8_t *)&record, address, sizeof(record));
     SPI_FLASH_PageWrite(&committed_state, address + 5U, 1U);
+
+    // 再次回读，验证写入的日志记录是否有效
+    SPI_FLASH_BufferRead((uint8_t *)&record, address, sizeof(record));
+    if (Flash_IsValidLog(&record))
+    {
+        Flash_LogCacheInsert(type, record.tick, argument);
+        s_next_log_slot++;
+    }
 }
 
 // 当 STM32 ↔ ESP32 串口链路已在线时，从外部 Flash 中找出一条“已提交但尚未云确认”的旧记录，再次交给 ESPLink 发送

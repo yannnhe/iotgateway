@@ -1,6 +1,7 @@
 #ifndef IOTGATEWAY_MODBUS_H
 #define IOTGATEWAY_MODBUS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "FreeRTOS.h"
@@ -25,5 +26,6 @@ extern QueueHandle_t sensor_data_queue;
 
 void Modbus_Init(void);
 void Modbus(void *argument);
+bool Modbus_GetLatestData(SensorData_t *data);
 
 #endif /* IOTGATEWAY_MODBUS_H */

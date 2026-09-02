@@ -41,6 +41,7 @@ add_subdirectory(cmake/stm32cubemx)
 add_subdirectory(ESPlink)
 add_subdirectory(Flash)
 add_subdirectory(Modbus)
+add_subdirectory(UI)
 
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -69,6 +70,7 @@ list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
     modbus
+    ui
 
     # Add user defined libraries
 )

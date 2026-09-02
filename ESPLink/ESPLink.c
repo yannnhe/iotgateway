@@ -68,6 +68,7 @@ static void ESPLink_HandleHello(const uint8_t *payload, uint16_t length);
 static void ESPLink_HandleHelloAck(const uint8_t *payload, uint16_t length);
 static void ESPLink_HandleLinkAck(const uint8_t *payload, uint16_t length);
 static void ESPLink_HandleCloudAck(const uint8_t *payload, uint16_t length);
+static void ESPLink_HandleLogEvent(const uint8_t *payload, uint16_t length);
 static bool ESPLink_SendSensor(const FlashOutboxRecord_t *record);
 static void ESPLink_ServicePendingSensor(void);
 static uint32_t ESPLink_CreateBootId(void);
@@ -414,6 +415,9 @@ static void ESPLink_ProcessRawFrame(const uint8_t *raw, uint16_t raw_length)
         case ESP_LINK_MSG_CLOUD_ACK:
             ESPLink_HandleCloudAck(&raw[7], payload_length);
             break;
+        case ESP_LINK_MSG_LOG_EVENT:
+            ESPLink_HandleLogEvent(&raw[7], payload_length);
+            break;
         default:
             break;
     }
@@ -435,6 +439,7 @@ static void ESPLink_HandleHello(const uint8_t *payload, uint16_t length)
 
     if ((length != sizeof(response)) || (payload[1] != ESP_LINK_PROTOCOL_VERSION)) return;
 
+    if (!s_link_online) (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ONLINE, 0U, 0U);
     s_link_online = true;
     response[0] = ESP_LINK_ROLE_STM32;
     response[1] = ESP_LINK_PROTOCOL_VERSION;
@@ -446,7 +451,21 @@ static void ESPLink_HandleHello(const uint8_t *payload, uint16_t length)
 // 处理 HELLO_ACK 消息
 static void ESPLink_HandleHelloAck(const uint8_t *payload, uint16_t length)
 {
-    if ((length == 10U) && (payload[1] == ESP_LINK_PROTOCOL_VERSION)) s_link_online = true;
+    if ((length == 10U) && (payload[1] == ESP_LINK_PROTOCOL_VERSION))
+    {
+        if (!s_link_online) (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ONLINE, 0U, 0U);
+        s_link_online = true;
+    }
+}
+
+static void ESPLink_HandleLogEvent(const uint8_t *payload, uint16_t length)
+{
+    FlashLogEventType_t type;
+
+    if (length != 5U) return;
+    type = (FlashLogEventType_t)payload[0];
+    if ((type < FLASH_LOG_EVENT_MQTT_CONNECTED) || (type > FLASH_LOG_EVENT_MQTT_PUBACK)) return;
+    (void)Flash_LogSubmit(type, ESPLink_ReadU32(&payload[1]), 0U);
 }
 
 /*
@@ -555,6 +574,8 @@ static void ESPLink_ServicePendingSensor(void)
         if (s_pending.retry_count >= (sizeof(retry_backoff_ms) / sizeof(retry_backoff_ms[0])))
         {
             s_pending.waiting_ack = false;
+            (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ACK_TIMEOUT, s_pending.record.record_id, 0U);
+            if (s_link_online) (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_OFFLINE, 0U, 0U);
             s_link_online = false; // 三次重传超时，认为链路已断开
             return;
         }
