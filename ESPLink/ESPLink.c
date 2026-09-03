@@ -47,6 +47,8 @@ static uint8_t s_rx_frame[ESP_LINK_MAX_WIRE_FRAME];
 static uint16_t s_rx_frame_length;
 static uint8_t s_tx_wire[ESP_LINK_MAX_WIRE_FRAME];
 static bool s_link_online;
+static bool s_mqtt_status_known;
+static bool s_mqtt_connected;
 static uint32_t s_boot_id; // STM32 当前启动周期标识
 static uint16_t s_sequence; // STM32 发送帧的 16 位递增序号
 static TickType_t s_last_hello_tick;
@@ -68,6 +70,7 @@ static void ESPLink_HandleHello(const uint8_t *payload, uint16_t length);
 static void ESPLink_HandleHelloAck(const uint8_t *payload, uint16_t length);
 static void ESPLink_HandleLinkAck(const uint8_t *payload, uint16_t length);
 static void ESPLink_HandleCloudAck(const uint8_t *payload, uint16_t length);
+static void ESPLink_HandleNetworkStatus(const uint8_t *payload, uint16_t length);
 static void ESPLink_HandleLogEvent(const uint8_t *payload, uint16_t length);
 static bool ESPLink_SendSensor(const FlashOutboxRecord_t *record);
 static void ESPLink_ServicePendingSensor(void);
@@ -105,6 +108,11 @@ BaseType_t ESPLink_QueueSensor(const FlashOutboxRecord_t *record, TickType_t wai
 bool ESPLink_IsOnline(void)
 {
     return s_link_online;
+}
+
+bool ESPLink_IsMqttConnected(void)
+{
+    return s_link_online && s_mqtt_status_known && s_mqtt_connected;
 }
 
 // ESPLink 主任务，负责协议状态机
@@ -415,6 +423,9 @@ static void ESPLink_ProcessRawFrame(const uint8_t *raw, uint16_t raw_length)
         case ESP_LINK_MSG_CLOUD_ACK:
             ESPLink_HandleCloudAck(&raw[7], payload_length);
             break;
+        case ESP_LINK_MSG_NETWORK_STATUS:
+            ESPLink_HandleNetworkStatus(&raw[7], payload_length);
+            break;
         case ESP_LINK_MSG_LOG_EVENT:
             ESPLink_HandleLogEvent(&raw[7], payload_length);
             break;
@@ -439,7 +450,12 @@ static void ESPLink_HandleHello(const uint8_t *payload, uint16_t length)
 
     if ((length != sizeof(response)) || (payload[1] != ESP_LINK_PROTOCOL_VERSION)) return;
 
-    if (!s_link_online) (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ONLINE, 0U, 0U);
+    if (!s_link_online)
+    {
+        (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ONLINE, 0U, 0U);
+        s_mqtt_status_known = false;
+        s_mqtt_connected = false;
+    }
     s_link_online = true;
     response[0] = ESP_LINK_ROLE_STM32;
     response[1] = ESP_LINK_PROTOCOL_VERSION;
@@ -453,9 +469,28 @@ static void ESPLink_HandleHelloAck(const uint8_t *payload, uint16_t length)
 {
     if ((length == 10U) && (payload[1] == ESP_LINK_PROTOCOL_VERSION))
     {
-        if (!s_link_online) (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ONLINE, 0U, 0U);
+        if (!s_link_online)
+        {
+            (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ONLINE, 0U, 0U);
+            s_mqtt_status_known = false;
+            s_mqtt_connected = false;
+        }
         s_link_online = true;
     }
+}
+
+/* 
+ * 其中 ESP32 现有的 8 字节载荷中：
+ * - payload[0]：Wi‑Fi 状态
+ * - payload[1]：MQTT 状态，2 为已连接，0 为未连接
+ * - payload[2..7]：链路标志、RSSI、IPv4 等
+ */
+static void ESPLink_HandleNetworkStatus(const uint8_t *payload, uint16_t length)
+{
+    if ((length != 8U) || ((payload[1] != 0U) && (payload[1] != 2U))) return;
+
+    s_mqtt_connected = payload[1] == 2U;
+    s_mqtt_status_known = true;
 }
 
 static void ESPLink_HandleLogEvent(const uint8_t *payload, uint16_t length)
@@ -577,6 +612,8 @@ static void ESPLink_ServicePendingSensor(void)
             (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_ACK_TIMEOUT, s_pending.record.record_id, 0U);
             if (s_link_online) (void)Flash_LogSubmit(FLASH_LOG_EVENT_ESP_LINK_OFFLINE, 0U, 0U);
             s_link_online = false; // 三次重传超时，认为链路已断开
+            s_mqtt_status_known = false;
+            s_mqtt_connected = false;
             return;
         }
         s_pending.retry_due = now + pdMS_TO_TICKS(retry_backoff_ms[s_pending.retry_count++]);

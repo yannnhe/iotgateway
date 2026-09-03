@@ -73,6 +73,8 @@ BaseType_t Flash_OutboxSubmit(const FlashSensorSample_t *sample, TickType_t wait
 BaseType_t Flash_OutboxAcknowledgeCloud(uint32_t boot_id, uint32_t record_id, TickType_t wait_ticks);
 BaseType_t Flash_LogSubmit(FlashLogEventType_t type, uint32_t argument, TickType_t wait_ticks);
 uint32_t Flash_LogGetLatest(FlashLogEntry_t *entries, uint32_t capacity);
+bool Flash_OutboxHasPersistentBacklog(void);
+bool Flash_HasCriticalFault(void);
 void Flash_OutboxTask(void *argument);
 
 #endif //IOTGATEWAY_FLASH_H

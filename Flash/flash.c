@@ -23,6 +23,8 @@
 #define FLASH_OUTBOX_SCAN_SLOTS_PER_STEP   16U          // 单次 Flash 扫描的最大槽位数，约束高优先级任务占用时间
 #define FLASH_OUTBOX_SLOT_CACHE_LENGTH     32U          // 最多缓存 32 个近期发送记录的物理槽位
 #define FLASH_OUTBOX_TASK_WAIT_MS          10U          // 无扫描工作时等待事件的最长时间
+#define FLASH_DIAGNOSTIC_BACKLOG_THRESHOLD_MS 30000U    // 诊断日志阈值：如果超过 30 秒没有日志记录，认为链路可能异常
+#define FLASH_DIAGNOSTIC_UPDATE_INTERVAL_MS 100U        // 诊断日志更新间隔：每 100 毫秒更新一次诊断日志
 
 // 日志记录相关
 #define FLASH_LOG_MAGIC                    0x474F4C49UL // 日志记录魔数
@@ -124,6 +126,15 @@ static uint32_t s_next_log_slot;        // 下一个日志记录存储位置
 static FlashLogEntry_t s_log_cache[FLASH_LOG_CACHE_LENGTH]; // 日志记录缓存
 static uint32_t s_log_cache_count;      // 日志记录缓存当前使用数量
 
+// 诊断日志记录
+static volatile bool s_persistent_backlog;          // 是否存在持久性日志记录
+static volatile bool s_critical_fault;              // 是否存在严重故障
+
+static TickType_t s_diagnostic_last_check_tick;     // 上一次诊断日志检查时间
+static TickType_t s_unacked_since_tick;             // 上一次未确认记录检查时间
+static bool s_diagnostic_last_check_valid;          // 上一次诊断日志检查是否有效
+static bool s_unacked_since_valid;                  // 上一次未确认记录检查是否有效
+
 static uint16_t Flash_Crc16Ccitt(const uint8_t *data, uint32_t length);
 static uint16_t Flash_RecordCrc(const FlashStorageRecord_t *record);
 static uint32_t Flash_SlotAddress(uint32_t slot);
@@ -141,6 +152,7 @@ static void Flash_AckSearchStep(void);
 static void Flash_HandleCloudAck(uint32_t boot_id, uint32_t record_id);
 static void Flash_ProcessEvent(const FlashEvent_t *event);
 static bool Flash_HasUnackedRecords(void);
+static void Flash_UpdateDiagnosticBacklog(void);
 static void Flash_AppendOverwriteLog(uint32_t overwritten_record_id);
 static uint16_t Flash_LogRecordCrc(const FlashLogRecord_t *record);
 static bool Flash_IsValidLog(const FlashLogRecord_t *record);
@@ -171,6 +183,11 @@ bool Flash_OutboxInit(uint32_t boot_id)
     s_slot_cache_next = 0U;
     s_next_log_slot = 0U;
     s_log_cache_count = 0U;
+
+    s_persistent_backlog = false;
+    s_critical_fault = false;
+    s_diagnostic_last_check_valid = false;
+    s_unacked_since_valid = false;
 
 #if FLASH_ERASE_CHIP_ON_BOOT
     /* 全片擦除后所有槽位均为空：无需再读取 7 MiB Outbox 做恢复扫描。 */
@@ -257,6 +274,16 @@ uint32_t Flash_LogGetLatest(FlashLogEntry_t *entries, uint32_t capacity)
     return count;
 }
 
+bool Flash_OutboxHasPersistentBacklog(void)
+{
+    return s_persistent_backlog;
+}
+
+bool Flash_HasCriticalFault(void)
+{
+    return s_critical_fault;
+}
+
 // Outbox 任务，负责处理传感器采样数据和云确认数据
 void Flash_OutboxTask(void *argument)
 {
@@ -265,6 +292,8 @@ void Flash_OutboxTask(void *argument)
     (void)argument;
     for (;;)
     {
+        Flash_UpdateDiagnosticBacklog();
+
         /*
          * 正在进行的缓存未命中 ACK 查找：
          * 如果正在找旧 ACK，先执行 ACK 查找步骤，再主动延时 1 ms
@@ -320,9 +349,14 @@ static void Flash_ProcessEvent(const FlashEvent_t *event)
         record.reserved = 0U;
 
         // 找空闲槽位；若没有则回收扇区
-        if (!Flash_FindFreeSlot(&slot) && !Flash_ReclaimSector(&slot)) return;
+        if (!Flash_FindFreeSlot(&slot) && !Flash_ReclaimSector(&slot))
+        {
+            s_critical_fault = true;
+            return;
+        }
         if (!Flash_WriteRecord(slot, &record)) // 写入 Flash 失败，记录日志
         {
+            s_critical_fault = true;
             Flash_AppendLog(FLASH_LOG_EVENT_OUTBOX_WRITE_FAILED, record.record_id);
             return;
         }
@@ -358,6 +392,43 @@ static bool Flash_HasUnackedRecords(void)
         if (s_unacked_count_per_sector[sector] > 0U) return true;
     }
     return false;
+}
+
+// 更新诊断日志记录
+static void Flash_UpdateDiagnosticBacklog(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    
+    // 限制为每 100 ms 更新一次诊断日志
+    if (s_diagnostic_last_check_valid
+        && ((now - s_diagnostic_last_check_tick) < pdMS_TO_TICKS(FLASH_DIAGNOSTIC_UPDATE_INTERVAL_MS)))
+    {
+        return;
+    }
+    s_diagnostic_last_check_tick = now;
+    s_diagnostic_last_check_valid = true;
+
+    // 检查是否有任何未确认记录
+    if (!Flash_HasUnackedRecords())
+    {
+        s_persistent_backlog = false;
+        s_unacked_since_valid = false;
+        return;
+    }
+
+    // 有未确认记录，但这是本轮连续积压的首次发现
+    if (!s_unacked_since_valid)
+    {
+        s_unacked_since_tick = now;
+        s_unacked_since_valid = true;
+        return;
+    }
+
+    // 未确认记录持续存在超过阈值，记录为持久性日志记录，闪烁黄灯
+    if ((now - s_unacked_since_tick) >= pdMS_TO_TICKS(FLASH_DIAGNOSTIC_BACKLOG_THRESHOLD_MS))
+    {
+        s_persistent_backlog = true;
+    }
 }
 
 // 计算 CRC-16 校验和

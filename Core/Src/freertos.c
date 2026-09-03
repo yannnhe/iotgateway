@@ -29,6 +29,7 @@
 #include "ESPLink.h"
 #include "flash.h"
 #include "ui_app.h"
+#include "diagnostics.h"
 
 /* USER CODE END Includes */
 
@@ -123,6 +124,7 @@ void MX_FREERTOS_Init(void) {
   if (xTaskCreate(Flash_OutboxTask, "FlashOutbox", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
   if (xTaskCreate(ESPLink_Task, "ESPLink", 768U, NULL, (UBaseType_t)(osPriorityNormal + 2), NULL) != pdPASS) Error_Handler();
   if (xTaskCreate(UiApp_Task, "UI", 1536U, NULL, (UBaseType_t)osPriorityNormal, NULL) != pdPASS) Error_Handler();
+  if (xTaskCreate(Diagnostics_Task, "DiagLED", 256U, NULL, (UBaseType_t)osPriorityLow, NULL) != pdPASS) Error_Handler();
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */

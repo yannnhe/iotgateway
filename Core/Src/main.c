@@ -29,6 +29,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "spi_flash.h"
+#include "diagnostics.h"
 
 /* USER CODE END Includes */
 
@@ -94,6 +95,7 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  Diagnostics_Init();
   MX_DMA_Init();
   MX_RTC_Init();
   MX_USART1_UART_Init();
@@ -206,6 +208,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  Diagnostics_LatchCriticalFault();
   __disable_irq();
   while (1)
   {

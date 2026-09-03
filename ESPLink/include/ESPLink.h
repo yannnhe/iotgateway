@@ -28,6 +28,7 @@ bool ESPLink_Init(uint32_t boot_id);
 uint32_t ESPLink_GetBootId(void);
 BaseType_t ESPLink_QueueSensor(const FlashOutboxRecord_t *record, TickType_t wait_ticks);
 bool ESPLink_IsOnline(void);
+bool ESPLink_IsMqttConnected(void);
 void ESPLink_Task(void *argument);
 
 // 中断处理函数
