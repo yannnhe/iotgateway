@@ -13,7 +13,7 @@
 #include "task.h"
 
 #define UI_REFRESH_PERIOD_MS   5U   // UI 任务循环周期
-#define UI_LOG_LINES           10U  // 日志屏幕显示的行数
+#define UI_LOG_LINES           11U  // 日志屏幕显示的行数
 
 // LVGL 对象指针
 static lv_obj_t *s_main_screen;     // 主屏幕对象

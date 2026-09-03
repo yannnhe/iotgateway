@@ -17,9 +17,10 @@ MQTT QoS 1 Broker PUBACK
   -> STM32 marks the matching Flash Outbox record CLOUD_ACKED
 ```
 
-Only this `CLOUD_ACK` permits Outbox recovery. Do not change the Outbox record
-format, retry semantics, or the QoS1 -> PUBACK -> CLOUD_ACK chain while working
-on LVGL, unless the user explicitly authorizes it.
+Only this `CLOUD_ACK` permits Outbox recovery. The user has explicitly
+authorized the current runtime lookup/scheduling optimization described below,
+but it does not change the Outbox record format, retry semantics, or the QoS1
+-> PUBACK -> CLOUD_ACK chain.
 
 ## 2. Current STM32/ESPLink status
 
@@ -67,9 +68,10 @@ MADCTL `0x68` for landscape/BGR. Touch uses the accepted fixed calibration:
 X: 170..1900, Y: 190..1900, swap X/Y, mirror both axes
 ```
 
-No hardware display or touch test has been performed yet. Verify colour order,
-landscape direction and touch calibration on the target board before treating
-the UI as hardware-complete.
+The LVGL/UI implementation is now complete. The current target has run the
+main UI successfully; values, link state, time and Logs are visible on the LCD.
+Keep the fixed touch calibration above when moving to another board or revising
+the touch driver; no further LVGL feature work is currently planned.
 
 ## 4. Current UI behaviour and data boundary
 
@@ -81,7 +83,8 @@ Main Monitor page:
 - English-only text.
 - Temperature, humidity and illuminance cards.
 - Each item shows `Valid`/`Invalid`; an invalid value displays `--`.
-- Sample timestamp is the STM32 uptime tick formatted as `HH:MM:SS`.
+- `Time Since Boot` is the STM32 uptime formatted as `HH:MM:SS` and updates
+  independently once per second; it is not the sensor sample timestamp.
 - ESPLink state comes directly from `ESPLink_IsOnline()` and displays
   `ESP32 Online` or `ESP32 Offline`.
 - A `Logs` button enters the log page.
@@ -89,9 +92,12 @@ Main Monitor page:
 Logs page:
 
 - A `Back` button returns to the main page.
-- Shows at most 10 newest entries, newest first.
+- Shows at most 11 newest entries, newest first.
 - There is intentionally no history scrolling.
 - Timestamps are STM32 uptime formatted as `HH:MM:SS`.
+
+`LV_USE_FLOAT=1` is enabled because the cards use LVGL's builtin `%f` formatter
+for temperature, humidity and illuminance text.
 
 The UI must not consume `sensor_data_queue`: a FreeRTOS queue is destructive
 for receivers. Modbus now publishes a completed snapshot through:
@@ -126,7 +132,7 @@ uint32_t Flash_LogGetLatest(FlashLogEntry_t *entries, uint32_t capacity);
 All writers submit events to the Flash task queue. `Flash_AppendLog()` is called
 only by the Flash task. It writes the record first with state `0xFF`, then writes
 the one-byte committed state `0xFE`, reads it back and validates magic/state/type
-and CRC before adding it to a protected RAM cache of the newest 10 entries.
+and CRC before adding it to a protected RAM cache of the newest 11 entries.
 `Flash_LogGetLatest()` copies this cache; UI never accesses SPI Flash directly.
 
 Recorded event types include: system boot; Modbus temperature/humidity and light
@@ -144,6 +150,43 @@ subsequent slots are not necessarily erased. It is not a current build blocker,
 but must be redesigned as a proper sector ring before relying on infinite log
 retention. Do not silently alter this behaviour without discussing it with the
 user.
+
+### Runtime Outbox replay and Cloud ACK lookup
+
+The startup scan of the complete 7 MiB Outbox remains intentionally intact for
+recovery. Runtime full-region scans have been removed from normal replay and
+Cloud ACK handling:
+
+- `s_unacked_count_per_sector[1792]` is reconstructed during startup scan and
+  tracks valid `COMMITTED` records per 4 KiB Outbox sector. It is incremented
+  after a successful new record commit, decremented only after a verified
+  `CLOUD_ACKED` transition, and cleared when that sector is erased/reclaimed.
+- If all sector counts are zero, the once-per-second replay check does no P25Q64
+  reads.
+- `Flash_ReplayStep()` scans at most 16 64-byte slots per invocation and then
+  the Flash task delays one RTOS tick. It uses the sector counts to skip sectors
+  without pending records. It still queues at most one replay record per
+  second.
+- A 32-entry RAM cache maps recently queued `boot_id + record_id` pairs to
+  their Flash slot. A cache-hit `CLOUD_ACK` validates that one record, writes
+  state `0xFC`, reads back to validate it, and only then decrements its sector
+  count.
+- A cache-miss `CLOUD_ACK` is **not dropped**. `FlashAckSearch_t` performs a
+  priority, resumable lookup over sectors with nonzero counts, again at no more
+  than 16 Flash slots per step with a one-tick delay between steps. New replay
+  is paused while this ACK search is active.
+- The Flash event queue was enlarged from 16 to 32 entries to buffer events
+  during a cache-miss ACK lookup.
+
+This optimization preserves the sole recovery condition:
+
+```text
+Broker PUBACK -> ESP32 CLOUD_ACK -> verified STM32 state transition to CLOUD_ACKED
+```
+
+`Flash_FindFreeSlot()` and `Flash_ReclaimSector()` still contain their existing
+whole-region scans; they occur only when seeking space or when the Outbox is
+full, and are intentionally out of the scope of this runtime replay fix.
 
 ## 6. ESPLink and ESP32 additions for logging
 
@@ -184,22 +227,25 @@ result is rebuilt successfully.
 The STM32 CMake build has succeeded:
 
 ```text
-cmake --build build/Debug --parallel 4
-RAM:   68736 B / 128 KiB (52.44%)
-FLASH: 360240 B / 512 KiB (68.71%)
+cmake --build build/Debug --target iotgateway --parallel 16
+RAM:   88488 B / 128 KiB (67.51%)
+FLASH: 367308 B / 512 KiB (70.06%)
 ```
 
-`build/Debug/iotgateway.elf` is generated. `git diff --check` has no whitespace
-errors (Git may print existing CRLF conversion warnings).
+`build/Debug/iotgateway.elf` is generated. The scoped check
+`git diff --check -- UI/ui_app.c Flash/flash.c` has no whitespace errors; Git
+may print existing LF-to-CRLF conversion warnings. Ninja may print
+`premature end of file; recovering`, but the final link and memory report above
+succeeded.
 
 ESP-IDF's `idf.py` was not available in this host environment, so the ESP32-C3
 source changes for log reporting have not been locally built in this session.
 
 ## 9. Working-tree and safety rules
 
-- The worktree contains uncommitted user/task changes, including the new `UI/`
-  directory and changes in `CMakeLists.txt`, `Core`, `Flash`, `Modbus`, `ESPLink`
-  and `ESP32C3`. Preserve unrelated modifications.
+- The current dirty worktree contains `.gitignore`, `Flash/flash.c`,
+  `UI/ui_app.c`, and this context file. Preserve all existing modifications;
+  do not overwrite or revert them.
 - Do not use `git reset --hard`, `git checkout --`, or destructive cleanup.
 - CubeMX files may be changed only in `USER CODE` regions or through independent
   modules.
@@ -207,8 +253,12 @@ source changes for log reporting have not been locally built in this session.
   print, call LVGL or operate Flash there.
 - Flash accesses belong to the Flash task. LVGL accesses belong to the UI task.
 - Do not expose MQTT credentials, broker URI, UID or topic from Kconfig/sdkconfig.
-- The user has now authorized LVGL/UI implementation, but future materially
-  different work still needs explicit authorization.
+- FreeRTOS dynamic heap is now `32768` bytes. It was increased because the UI
+  task has a 1536-word (6144-byte) stack; do not reduce it without recalculating
+  all dynamically allocated task stacks and TCBs.
+- LVGL/UI work is complete. Future materially different work, MQTT fault fixes,
+  Outbox format changes, or Flash log retention redesign still need explicit
+  authorization.
 
 ## 10. Handoff prompt for the next agent
 
@@ -216,11 +266,14 @@ Read this `PROJECT_CONTEXT.md` first, then inspect the current dirty worktree
 before making any change. This is an STM32F411 Modbus -> P25Q64 Flash Outbox ->
 ESPLink -> ESP32-C3 QoS1 gateway: preserve the invariant that only MQTT Broker
 PUBACK leads to ESP32 CLOUD_ACK and then STM32 Outbox recovery. LVGL 9.5,
-ILI9341 SPI2, polled SPI5 touch, a main monitor page and a latest-10 Logs page
-are already implemented and the STM32 CMake build succeeds. UI is the sole
-LVGL owner and must read `Modbus_GetLatestData()` snapshots rather than consume
-`sensor_data_queue`; UI must not access SPI Flash. Flash logs and ESPLink
-`LOG_EVENT (0x14)` are added as a side channel. Hardware LCD/touch testing and
-ESP-IDF compilation remain pending. Do not fix MQTT or change reliable uplink
-semantics unless the user explicitly asks. There is a known future task to make
-Flash event-log retention a correct sector ring after its 1 MiB region fills.
+ILI9341 SPI2, polled SPI5 touch, and the completed main monitor / latest-11
+Logs UI are present; the STM32 CMake build succeeds. UI is the sole LVGL owner
+and must read `Modbus_GetLatestData()` snapshots rather than consume
+`sensor_data_queue`; UI must not access SPI Flash. `Time Since Boot` updates
+once per second, and LVGL float formatting is enabled. Flash logs and ESPLink
+`LOG_EVENT (0x14)` are a side channel. Runtime Outbox replay and cache-miss
+CLOUD_ACK lookup are bounded to 16 Flash slots per work step and preserve the
+PUBACK -> CLOUD_ACK -> CLOUD_ACKED rule. ESP-IDF compilation remains pending.
+Do not fix MQTT or change reliable uplink semantics unless the user explicitly
+asks. There is a known future task to make Flash event-log retention a correct
+sector ring after its 1 MiB region fills.

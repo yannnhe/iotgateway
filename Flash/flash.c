@@ -16,15 +16,19 @@
 #define FLASH_OUTBOX_RECORD_SIZE           64U          // 每条 Outbox 记录固定 64 字节
 #define FLASH_OUTBOX_SECTOR_SIZE           4096U        // 每个 Flash 扇区大小，用于存储多个 Outbox 记录
 #define FLASH_OUTBOX_SLOT_COUNT            (FLASH_OUTBOX_REGION_SIZE / FLASH_OUTBOX_RECORD_SIZE) // 7 MiB Outbox 区总共可容纳的记录数
-#define FLASH_OUTBOX_SLOTS_PER_SECTOR      (FLASH_OUTBOX_SECTOR_SIZE / FLASH_OUTBOX_RECORD_SIZE)
-#define FLASH_OUTBOX_QUEUE_LENGTH          16U          // Outbox 事件队列长度，用于存储待处理的 Outbox 事件
+#define FLASH_OUTBOX_SLOTS_PER_SECTOR      (FLASH_OUTBOX_SECTOR_SIZE / FLASH_OUTBOX_RECORD_SIZE) // 每个 Flash 扇区可容纳的记录数
+#define FLASH_OUTBOX_SECTOR_COUNT           (FLASH_OUTBOX_SLOT_COUNT / FLASH_OUTBOX_SLOTS_PER_SECTOR) // Outbox 区总共可容纳的 Flash 扇区数
+#define FLASH_OUTBOX_QUEUE_LENGTH          32U          // Outbox 事件队列长度，用于存储待处理的 Outbox 事件
 #define FLASH_OUTBOX_REPLAY_INTERVAL_MS    1000U        // Outbox 事件重放间隔，用于处理已确认的 Outbox 记录
+#define FLASH_OUTBOX_SCAN_SLOTS_PER_STEP   16U          // 单次 Flash 扫描的最大槽位数，约束高优先级任务占用时间
+#define FLASH_OUTBOX_SLOT_CACHE_LENGTH     32U          // 最多缓存 32 个近期发送记录的物理槽位
+#define FLASH_OUTBOX_TASK_WAIT_MS          10U          // 无扫描工作时等待事件的最长时间
 
 // 日志记录相关
 #define FLASH_LOG_MAGIC                    0x474F4C49UL // 日志记录魔数
 #define FLASH_LOG_RECORD_SIZE              32U          // 每条日志记录固定 32 字节
 #define FLASH_LOG_SLOT_COUNT               (FLASH_LOG_REGION_SIZE / FLASH_LOG_RECORD_SIZE) // 1 MiB 日志区总共可容纳的记录数
-#define FLASH_LOG_CACHE_LENGTH             10U
+#define FLASH_LOG_CACHE_LENGTH             11U
 
 typedef struct __attribute__((packed)) // 禁止编译器插入额外对齐字节
 {
@@ -71,6 +75,36 @@ typedef struct
     } data;
 } FlashEvent_t; // Flash 事件结构体
 
+typedef struct
+{
+    uint32_t boot_id;
+    uint32_t record_id;
+    uint32_t slot;
+    bool valid;
+} FlashSlotCacheEntry_t; // Outbox 记录 slot 缓存条体
+
+/*
+ * 这是“缓存未命中 ACK”的恢复查找状态机。
+ * 例如 STM32 重启后，ESP32 发送旧记录的：
+ * CLOUD_ACK(old_boot_id, old_record_id)
+ * 此时 RAM slot 缓存为空，但 Flash 中旧记录仍可能是 COMMITTED。该结构保存搜索断点：
+ * - sector：当前搜索的扇区；
+ * - slot_in_sector：当前扇区内已扫描到第几个槽位；
+ * - sectors_visited：已经遍历过多少扇区；
+ * - active：是否正在处理这个 ACK；
+ * - boot_id / record_id：目标记录身份。
+ * 所以每次任务运行只扫描一小段，下次从断点继续，而不是重新从 Outbox 开头扫描。
+ */
+typedef struct
+{
+    uint32_t boot_id;
+    uint32_t record_id;
+    uint32_t sector;
+    uint32_t slot_in_sector;
+    uint32_t sectors_visited;
+    bool active;
+} FlashAckSearch_t; // Outbox 记录确认搜索结构体
+
 // 编译检查：结构体大小是否符合预期
 _Static_assert(sizeof(FlashOutboxRecord_t) == 24U, "unexpected protocol record size");
 _Static_assert(sizeof(FlashStorageRecord_t) == FLASH_OUTBOX_RECORD_SIZE, "unexpected flash record size");
@@ -80,8 +114,12 @@ static QueueHandle_t s_event_queue;     // Flash 事件队列
 static uint32_t s_boot_id;              // 当前 STM32 启动 ID，写入新 Outbox 记录
 static uint32_t s_next_record_id;       // 下一个 Outbox 记录 ID  
 static uint32_t s_next_slot;            // 下一个 Outbox 记录存储位置
-static uint32_t s_replay_slot;          // 补发扫描时当前位置   
+static uint32_t s_replay_slot;          // 补发扫描时当前位置
 static TickType_t s_last_replay_tick;   // 上一次补发尝试时间
+static uint8_t s_unacked_count_per_sector[FLASH_OUTBOX_SECTOR_COUNT]; // 每个 Flash 扇区未确认记录数
+static FlashSlotCacheEntry_t s_slot_cache[FLASH_OUTBOX_SLOT_CACHE_LENGTH]; // Outbox 记录 slot 缓存
+static uint32_t s_slot_cache_next;      // Outbox 记录 slot 缓存下一个可用位置
+static FlashAckSearch_t s_ack_search;   // Outbox 记录确认搜索结构体
 static uint32_t s_next_log_slot;        // 下一个日志记录存储位置
 static FlashLogEntry_t s_log_cache[FLASH_LOG_CACHE_LENGTH]; // 日志记录缓存
 static uint32_t s_log_cache_count;      // 日志记录缓存当前使用数量
@@ -95,14 +133,21 @@ static bool Flash_IsValidCommitted(const FlashStorageRecord_t *record);
 static bool Flash_WriteRecord(uint32_t slot, const FlashOutboxRecord_t *record);
 static bool Flash_FindFreeSlot(uint32_t *slot);
 static bool Flash_ReclaimSector(uint32_t *slot);
-static bool Flash_MarkCloudAcked(uint32_t boot_id, uint32_t record_id);
+static bool Flash_MarkCloudAckedAtSlot(uint32_t boot_id, uint32_t record_id, uint32_t slot);
+static void Flash_SlotCacheStore(uint32_t boot_id, uint32_t record_id, uint32_t slot);
+static bool Flash_SlotCacheLookup(uint32_t boot_id, uint32_t record_id, uint32_t *slot);
+static void Flash_AckSearchStart(uint32_t boot_id, uint32_t record_id);
+static void Flash_AckSearchStep(void);
+static void Flash_HandleCloudAck(uint32_t boot_id, uint32_t record_id);
+static void Flash_ProcessEvent(const FlashEvent_t *event);
+static bool Flash_HasUnackedRecords(void);
 static void Flash_AppendOverwriteLog(uint32_t overwritten_record_id);
 static uint16_t Flash_LogRecordCrc(const FlashLogRecord_t *record);
 static bool Flash_IsValidLog(const FlashLogRecord_t *record);
 static void Flash_LogCacheInsert(FlashLogEventType_t type, uint32_t tick, uint32_t argument);
 static void Flash_LogScan(void);
 static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument);
-static void Flash_ReplayOne(void);
+static bool Flash_ReplayStep(void);
 
 bool Flash_OutboxInit(uint32_t boot_id)
 {
@@ -120,6 +165,10 @@ bool Flash_OutboxInit(uint32_t boot_id)
     s_boot_id = boot_id;
     s_next_slot = 0U;
     s_replay_slot = 0U;
+    memset(s_unacked_count_per_sector, 0, sizeof(s_unacked_count_per_sector));
+    memset(s_slot_cache, 0, sizeof(s_slot_cache));
+    memset(&s_ack_search, 0, sizeof(s_ack_search));
+    s_slot_cache_next = 0U;
     s_next_log_slot = 0U;
     s_log_cache_count = 0U;
 
@@ -144,6 +193,11 @@ bool Flash_OutboxInit(uint32_t boot_id)
         {
             max_record_id = record.record.record_id;
             have_record = true;
+        }
+        // 统计 COMMITTED 记录数
+        if (Flash_IsValidCommitted(&record) && (record.state == FLASH_OUTBOX_STATE_COMMITTED))
+        {
+            s_unacked_count_per_sector[slot / FLASH_OUTBOX_SLOTS_PER_SECTOR]++;
         }
     }
 
@@ -207,54 +261,103 @@ uint32_t Flash_LogGetLatest(FlashLogEntry_t *entries, uint32_t capacity)
 void Flash_OutboxTask(void *argument)
 {
     FlashEvent_t event;
-    FlashOutboxRecord_t record;
-    uint32_t slot;
 
     (void)argument;
     for (;;)
     {
-        if (xQueueReceive(s_event_queue, &event, pdMS_TO_TICKS(100U)) == pdPASS)
+        /*
+         * 正在进行的缓存未命中 ACK 查找：
+         * 如果正在找旧 ACK，先执行 ACK 查找步骤，再主动延时 1 ms
+         * 此时新补发暂停，避免对同一未确认集合进行无意义重复发送
+         */
+        if (s_ack_search.active)
         {
-            if (event.type == FLASH_EVENT_SAMPLE) // 收到 SAMPLE
-            {
-                record.record_id = s_next_record_id++;
-                record.boot_id = s_boot_id;
-                record.uptime_ms = event.data.sample.uptime_ms;
-                record.temperature_x10 = event.data.sample.temperature_x10;
-                record.humidity_x10 = event.data.sample.humidity_x10;
-                record.illuminance_x1000 = event.data.sample.illuminance_x1000;
-                record.valid_mask = event.data.sample.valid_mask;
-                record.reserved_flags = 0U;
-                record.reserved = 0U;
-
-                // 找空闲槽位；若没有则回收扇区
-                if (!Flash_FindFreeSlot(&slot) && !Flash_ReclaimSector(&slot)) continue;
-                if (Flash_WriteRecord(slot, &record))
-                {
-                    s_next_slot = (slot + 1U) % FLASH_OUTBOX_SLOT_COUNT;
-                    (void)ESPLink_QueueSensor(&record, 0U); // 成功后投递给 ESPLink UART 队列
-                }
-                else // 写入 Flash 失败，记录日志
-                {
-                    Flash_AppendLog(FLASH_LOG_EVENT_OUTBOX_WRITE_FAILED, record.record_id);
-                }
-            }
-            else if (event.type == FLASH_EVENT_CLOUD_ACK) // 收到 CLOUD_ACK
-            {
-                (void)Flash_MarkCloudAcked(event.data.cloud_ack.boot_id, event.data.cloud_ack.record_id);
-            }
-            else if (event.type == FLASH_EVENT_LOG) // 收到 LOG
-            {
-                Flash_AppendLog(event.data.log.type, event.data.log.argument);
-            }
+            Flash_AckSearchStep();
+            vTaskDelay(pdMS_TO_TICKS(1U));
+            continue;
         }
 
-        if ((xTaskGetTickCount() - s_last_replay_tick) >= pdMS_TO_TICKS(FLASH_OUTBOX_REPLAY_INTERVAL_MS)) // 每秒尝试补发一条未云确认记录
+        // 已经在 Flash 事件队列中的事件
+        if (xQueueReceive(s_event_queue, &event, 0U) == pdPASS)
         {
-            s_last_replay_tick = xTaskGetTickCount();
-            Flash_ReplayOne();
+            Flash_ProcessEvent(&event);
+            continue;
+        }
+
+        // 已到一秒周期的补发分片
+        if ((xTaskGetTickCount() - s_last_replay_tick) >= pdMS_TO_TICKS(FLASH_OUTBOX_REPLAY_INTERVAL_MS))
+        {
+            if (!Flash_HasUnackedRecords() || Flash_ReplayStep()) s_last_replay_tick = xTaskGetTickCount();
+            vTaskDelay(pdMS_TO_TICKS(1U));
+            continue;
+        }
+
+        // 阻塞等待最多 10 ms 的新事件，让更低优先级的任务正常运行
+        if (xQueueReceive(s_event_queue, &event, pdMS_TO_TICKS(FLASH_OUTBOX_TASK_WAIT_MS)) == pdPASS)
+        {
+            Flash_ProcessEvent(&event);
         }
     }
+}
+
+static void Flash_ProcessEvent(const FlashEvent_t *event)
+{
+    FlashOutboxRecord_t record;
+    uint32_t slot;
+
+    if (event == NULL) return;
+
+    if (event->type == FLASH_EVENT_SAMPLE) // 收到 SAMPLE
+    {
+        record.record_id = s_next_record_id++;
+        record.boot_id = s_boot_id;
+        record.uptime_ms = event->data.sample.uptime_ms;
+        record.temperature_x10 = event->data.sample.temperature_x10;
+        record.humidity_x10 = event->data.sample.humidity_x10;
+        record.illuminance_x1000 = event->data.sample.illuminance_x1000;
+        record.valid_mask = event->data.sample.valid_mask;
+        record.reserved_flags = 0U;
+        record.reserved = 0U;
+
+        // 找空闲槽位；若没有则回收扇区
+        if (!Flash_FindFreeSlot(&slot) && !Flash_ReclaimSector(&slot)) return;
+        if (!Flash_WriteRecord(slot, &record)) // 写入 Flash 失败，记录日志
+        {
+            Flash_AppendLog(FLASH_LOG_EVENT_OUTBOX_WRITE_FAILED, record.record_id);
+            return;
+        }
+
+        // 只有 Flash 记录已成功提交，才把该记录加入扇区待确认计数
+        s_unacked_count_per_sector[slot / FLASH_OUTBOX_SLOTS_PER_SECTOR]++;
+        s_next_slot = (slot + 1U) % FLASH_OUTBOX_SLOT_COUNT;
+
+        // 若 ESPLink 队列满，记录仍保留在 Flash、计数仍为未确认，等待之后补发扫描
+        if (ESPLink_QueueSensor(&record, 0U) == pdPASS)
+        {
+            // 只有真的投递给 ESPLink，才缓存其 slot
+            Flash_SlotCacheStore(record.boot_id, record.record_id, slot);
+        }
+    }
+    else if (event->type == FLASH_EVENT_CLOUD_ACK) // 收到 CLOUD_ACK
+    {
+        Flash_HandleCloudAck(event->data.cloud_ack.boot_id, event->data.cloud_ack.record_id);
+    }
+    else if (event->type == FLASH_EVENT_LOG) // 收到 LOG
+    {
+        Flash_AppendLog(event->data.log.type, event->data.log.argument);
+    }
+}
+
+// 检查是否有任何未确认的 Outbox 记录，遍历所有扇区，不读取外部 P25Q64
+static bool Flash_HasUnackedRecords(void)
+{
+    uint32_t sector;
+
+    for (sector = 0U; sector < FLASH_OUTBOX_SECTOR_COUNT; sector++)
+    {
+        if (s_unacked_count_per_sector[sector] > 0U) return true;
+    }
+    return false;
 }
 
 // 计算 CRC-16 校验和
@@ -449,6 +552,7 @@ static bool Flash_ReclaimSector(uint32_t *slot)
         if (sector_all_acked) // 扇区内所有记录均已云确认
         {
             SPI_FLASH_SectorErase(FLASH_OUTBOX_REGION_START + sector * FLASH_OUTBOX_SECTOR_SIZE);
+            s_unacked_count_per_sector[sector] = 0U;
             *slot = sector * FLASH_OUTBOX_SLOTS_PER_SECTOR;
             return true;
         }
@@ -458,31 +562,158 @@ static bool Flash_ReclaimSector(uint32_t *slot)
 
     Flash_AppendOverwriteLog(oldest_record_id); // 记录覆盖日志
     SPI_FLASH_SectorErase(FLASH_OUTBOX_REGION_START + oldest_sector * FLASH_OUTBOX_SECTOR_SIZE);
+    s_unacked_count_per_sector[oldest_sector] = 0U; // 扇区内未确认计数清零
     *slot = oldest_sector * FLASH_OUTBOX_SLOTS_PER_SECTOR;
     return true;
 }
 
-// 扫描 Outbox，找到匹配：boot_id + record_id 且状态为 COMMITTED 的记录，将其状态标记为 CLOUD_ACKED
-static bool Flash_MarkCloudAcked(uint32_t boot_id, uint32_t record_id)
+// 将指定 boot_id 和 record_id 的槽位标记为已云确认
+static bool Flash_MarkCloudAckedAtSlot(uint32_t boot_id, uint32_t record_id, uint32_t slot)
 {
     FlashStorageRecord_t record;
     uint8_t acked_state = FLASH_OUTBOX_STATE_CLOUD_ACKED;
-    uint32_t slot;
+    uint32_t sector;
 
-    for (slot = 0U; slot < FLASH_OUTBOX_SLOT_COUNT; slot++)
+    // 读取记录，验证是否有效且匹配 boot_id 和 record_id
+    if (!Flash_ReadRecord(slot, &record) || !Flash_IsValidCommitted(&record) ||
+        (record.record.boot_id != boot_id) || (record.record.record_id != record_id))
     {
-        if (!Flash_ReadRecord(slot, &record)) return false; // 读取记录失败立即返回
+        return false;
+    }
 
-        if (Flash_IsValidCommitted(&record) &&
-            (record.state == FLASH_OUTBOX_STATE_COMMITTED) &&
-            (record.record.boot_id == boot_id) &&
-            (record.record.record_id == record_id))
+    if (record.state == FLASH_OUTBOX_STATE_CLOUD_ACKED) return true;
+    if (record.state != FLASH_OUTBOX_STATE_COMMITTED) return false;
+
+    // 若仍是 COMMITTED，写状态字节 0xFC 到 Flash，标记为已云确认
+    SPI_FLASH_PageWrite(&acked_state, Flash_SlotAddress(slot) + 5U, 1U);
+    if (!Flash_ReadRecord(slot, &record) || !Flash_IsValidCommitted(&record) ||
+        (record.state != FLASH_OUTBOX_STATE_CLOUD_ACKED) ||
+        (record.record.boot_id != boot_id) || (record.record.record_id != record_id))
+    {
+        return false;
+    }
+
+    // 对应扇区未确认计数减一
+    sector = slot / FLASH_OUTBOX_SLOTS_PER_SECTOR;
+    if (s_unacked_count_per_sector[sector] > 0U) s_unacked_count_per_sector[sector]--;
+    return true;
+}
+
+// 存储指定 boot_id 和 record_id 的 slot 缓存
+static void Flash_SlotCacheStore(uint32_t boot_id, uint32_t record_id, uint32_t slot)
+{
+    FlashSlotCacheEntry_t *entry = &s_slot_cache[s_slot_cache_next];
+
+    entry->boot_id = boot_id;
+    entry->record_id = record_id;
+    entry->slot = slot;
+    entry->valid = true;
+    s_slot_cache_next = (s_slot_cache_next + 1U) % FLASH_OUTBOX_SLOT_CACHE_LENGTH;
+}
+
+// 在 RAM 中查找指定 boot_id 和 record_id 的 slot 缓存
+static bool Flash_SlotCacheLookup(uint32_t boot_id, uint32_t record_id, uint32_t *slot)
+{
+    uint32_t index;
+
+    if (slot == NULL) return false;
+    for (index = 0U; index < FLASH_OUTBOX_SLOT_CACHE_LENGTH; index++)
+    {
+        if (s_slot_cache[index].valid && (s_slot_cache[index].boot_id == boot_id) &&
+            (s_slot_cache[index].record_id == record_id))
         {
-            SPI_FLASH_PageWrite(&acked_state, Flash_SlotAddress(slot) + 5U, 1U);
+            *slot = s_slot_cache[index].slot;
             return true;
         }
     }
     return false;
+}
+
+// 初始化：开始云确认搜索
+static void Flash_AckSearchStart(uint32_t boot_id, uint32_t record_id)
+{
+    s_ack_search.boot_id = boot_id;     // 本次 CLOUD_ACK 对应的 STM32 启动 ID
+    s_ack_search.record_id = record_id; // 本次 ACK 对应的 Outbox 记录 ID
+    s_ack_search.sector = 0U;           // 当前扇区索引
+    s_ack_search.slot_in_sector = 0U;   // 当前扇区槽位索引
+    s_ack_search.sectors_visited = 0U;  // 已完整跳过/扫描过的扇区数量
+    s_ack_search.active = true;         // 是否仍有一个 ACK 查找任务在进行
+}
+
+/*
+ * 该函数的规则：
+ * 1. 若当前扇区 s_unacked_count_per_sector[sector] == 0，不读 Flash，直接跳下一个扇区。
+ * 2. 若计数非零，读取该扇区当前槽位。
+ * 3. 每次最多实际读取 16 个槽位。
+ * 4. 每扫描完整个扇区的 64 槽，切到下一个扇区。
+ * 5. 找到精确匹配的：
+ */
+static void Flash_AckSearchStep(void)
+{
+    FlashStorageRecord_t record;
+    uint32_t scanned_slots = 0U;
+    uint32_t slot;
+
+    // 扫描未确认记录，最多扫描 FLASH_OUTBOX_SCAN_SLOTS_PER_STEP 个槽位
+    while (s_ack_search.active && (scanned_slots < FLASH_OUTBOX_SCAN_SLOTS_PER_STEP))
+    {
+        // 遍历所有扇区后仍未找到，结束搜索
+        if (s_ack_search.sectors_visited >= FLASH_OUTBOX_SECTOR_COUNT)
+        {
+            s_ack_search.active = false;
+            return;
+        }
+
+        // 当前扇区没有未确认记录，直接跳到下一个扇区
+        if (s_unacked_count_per_sector[s_ack_search.sector] == 0U)
+        {
+            s_ack_search.sector = (s_ack_search.sector + 1U) % FLASH_OUTBOX_SECTOR_COUNT;
+            s_ack_search.slot_in_sector = 0U;
+            s_ack_search.sectors_visited++;
+            continue;
+        }
+
+        // 算出绝对 slot
+        slot = s_ack_search.sector * FLASH_OUTBOX_SLOTS_PER_SECTOR + s_ack_search.slot_in_sector;
+
+        // 推进当前扇区槽位索引，扫描槽位数加一
+        s_ack_search.slot_in_sector++;
+        scanned_slots++;
+
+        //  读取当前槽位并验证有效性，标记为已云确认
+        if (Flash_ReadRecord(slot, &record) && Flash_IsValidCommitted(&record) &&
+            (record.state == FLASH_OUTBOX_STATE_COMMITTED) &&
+            (record.record.boot_id == s_ack_search.boot_id) &&
+            (record.record.record_id == s_ack_search.record_id))
+        {
+            (void)Flash_MarkCloudAckedAtSlot(s_ack_search.boot_id, s_ack_search.record_id, slot);
+            s_ack_search.active = false;
+            return;
+        }
+
+        // 扫描完整个扇区的 64 槽，切到下一个扇区
+        if (s_ack_search.slot_in_sector >= FLASH_OUTBOX_SLOTS_PER_SECTOR)
+        {
+            s_ack_search.sector = (s_ack_search.sector + 1U) % FLASH_OUTBOX_SECTOR_COUNT;
+            s_ack_search.slot_in_sector = 0U;
+            s_ack_search.sectors_visited++; // 防止无限循环
+        }
+    }
+}
+
+// 处理云确认
+static void Flash_HandleCloudAck(uint32_t boot_id, uint32_t record_id)
+{
+    uint32_t slot;
+
+    if (Flash_SlotCacheLookup(boot_id, record_id, &slot) &&
+        Flash_MarkCloudAckedAtSlot(boot_id, record_id, slot))
+    {
+        return;
+    }
+
+    // 若 RAM slot 缓存未命中，则启动搜索状态机，分片扫描 Flash 扇区
+    Flash_AckSearchStart(boot_id, record_id);
 }
 
 /*
@@ -599,28 +830,51 @@ static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument)
     }
 }
 
-// 当 STM32 ↔ ESP32 串口链路已在线时，从外部 Flash 中找出一条“已提交但尚未云确认”的旧记录，再次交给 ESPLink 发送
-static void Flash_ReplayOne(void)
+// 当 STM32 ↔ ESP32 串口链路已在线时，分片找出一条“已提交但尚未云确认”的旧记录，再次交给 ESPLink 发送
+static bool Flash_ReplayStep(void)
 {
     FlashStorageRecord_t record;
     FlashOutboxRecord_t replay_record;
+    uint32_t sector;
     uint32_t count;
 
-    if (!ESPLink_IsOnline()) return; // 检查链路状态
+    if (!ESPLink_IsOnline()) return false; // 检查链路状态
 
-    for (count = 0U; count < FLASH_OUTBOX_SLOT_COUNT; count++)
+    for (count = 0U; count < FLASH_OUTBOX_SCAN_SLOTS_PER_STEP; count++) // 最多循环 16 次
     {
-        if (!Flash_ReadRecord(s_replay_slot, &record)) return;
+        sector = s_replay_slot / FLASH_OUTBOX_SLOTS_PER_SECTOR;
+        if (s_unacked_count_per_sector[sector] == 0U) // 若当前扇区未确认计数为零
+        {
+            for (sector = 0U; sector < FLASH_OUTBOX_SECTOR_COUNT; sector++)
+            {
+                // 在 RAM 中寻找下一个计数非零的扇区，并将游标跳到该扇区第一个槽位
+                const uint32_t candidate_sector =
+                    ((s_replay_slot / FLASH_OUTBOX_SLOTS_PER_SECTOR) + sector) % FLASH_OUTBOX_SECTOR_COUNT;
+                if (s_unacked_count_per_sector[candidate_sector] > 0U)
+                {
+                    s_replay_slot = candidate_sector * FLASH_OUTBOX_SLOTS_PER_SECTOR;
+                    break;
+                }
+            }
+            if (sector >= FLASH_OUTBOX_SECTOR_COUNT) return false;
+        }
 
-        // 每读取一个槽位，扫描游标都会立即推进
+        // 找到待确认扇区后，才读 Flash
+        if (!Flash_ReadRecord(s_replay_slot, &record)) return false;
         s_replay_slot = (s_replay_slot + 1U) % FLASH_OUTBOX_SLOT_COUNT;
 
-        // 记录格式正确且状态为 COMMITTED 时
+        // 若记录有效且仍为 COMMITTED，则尝试交给 ESPLink
         if (Flash_IsValidCommitted(&record) && (record.state == FLASH_OUTBOX_STATE_COMMITTED))
         {
             replay_record = record.record;
-            (void)ESPLink_QueueSensor(&replay_record, 0U);
-            return;
+            if (ESPLink_QueueSensor(&replay_record, 0U) == pdPASS)
+            {
+                // 投递成功后也写入 slot 缓存，便于未来 CLOUD_ACK 直接定位
+                Flash_SlotCacheStore(replay_record.boot_id, replay_record.record_id,
+                                     (s_replay_slot + FLASH_OUTBOX_SLOT_COUNT - 1U) % FLASH_OUTBOX_SLOT_COUNT);
+            }
+            return true; // 找到一条候选记录后立即返回 true，最多每秒补发一条
         }
     }
+    return false;
 }
