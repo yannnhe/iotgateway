@@ -38,13 +38,10 @@ typedef struct
 } FlashLogEntry_t;
 
 /*
- * 调试/产测开关：设为 1 时，每次 STM32 启动都会擦除外接 P25Q64 的完整 8 MiB。
- * 默认必须保持为 0，避免正常重启时删除日志区和 Outbox 中尚未上云的数据。
- * 也可在构建参数中传入 -DFLASH_ERASE_CHIP_ON_BOOT=1 覆盖默认值。
+ * P25Q64 整片擦除只由启动时读取一次的 PB1（PY25Q64_ERASE）决定：
+ * 高电平请求擦除完整 8 MiB；内部下拉使低电平成为安全的默认值。
+ * 该选择在 Flash_OutboxInit() 中锁存，运行期间 PB1 电平变化不会触发擦除。
  */
-#ifndef FLASH_ERASE_CHIP_ON_BOOT
-#define FLASH_ERASE_CHIP_ON_BOOT           0U
-#endif
 
 typedef struct
 {

@@ -95,7 +95,6 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  Diagnostics_Init();
   MX_DMA_Init();
   MX_RTC_Init();
   MX_USART1_UART_Init();

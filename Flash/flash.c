@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "ESPLink.h"
+#include "main.h"
 #include "queue.h"
 #include "spi_flash.h"
 #include "task.h"
@@ -168,6 +169,8 @@ bool Flash_OutboxInit(uint32_t boot_id)
     uint32_t max_record_id = 0U;    // 扫描到的最大记录号
     bool have_record = false;       // 是否找到任何有效记录
     bool have_empty_slot = false;   // 是否找到任何空槽位
+    const bool erase_chip_on_boot =
+        HAL_GPIO_ReadPin(PY25Q64_ERASE_GPIO_Port, PY25Q64_ERASE_Pin) == GPIO_PIN_SET;
 
     if (SPI_FLASH_ReadID() != FLASH_ID) return false;
 
@@ -189,12 +192,13 @@ bool Flash_OutboxInit(uint32_t boot_id)
     s_diagnostic_last_check_valid = false;
     s_unacked_since_valid = false;
 
-#if FLASH_ERASE_CHIP_ON_BOOT
-    /* 全片擦除后所有槽位均为空：无需再读取 7 MiB Outbox 做恢复扫描。 */
-    SPI_FLASH_ChipErase();
-    s_next_record_id = 1U;
-    return true;
-#endif
+    // 如果 PB1 高电平，请求擦除完整 8 MiB
+    if (erase_chip_on_boot)
+    {
+        SPI_FLASH_ChipErase();
+        s_next_record_id = 1U;
+        return true;
+    }
     
     // 扫描整个 7 MiB Outbox 区域，查找最大记录号和第一个空槽位
     for (slot = 0U; slot < FLASH_OUTBOX_SLOT_COUNT; slot++)

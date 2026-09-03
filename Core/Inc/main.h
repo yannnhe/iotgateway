@@ -61,6 +61,8 @@ void Error_Handler(void);
 #define RS485_RSE_GPIO_Port GPIOA
 #define PY25Q64_CS_Pin GPIO_PIN_4
 #define PY25Q64_CS_GPIO_Port GPIOA
+#define PY25Q64_ERASE_Pin GPIO_PIN_1
+#define PY25Q64_ERASE_GPIO_Port GPIOB
 #define LCD_CS_Pin GPIO_PIN_12
 #define LCD_CS_GPIO_Port GPIOB
 #define LCD_RST_Pin GPIO_PIN_8

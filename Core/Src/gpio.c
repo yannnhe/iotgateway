@@ -70,6 +70,12 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
+  /*Configure GPIO pin : PY25Q64_ERASE_Pin */
+  GPIO_InitStruct.Pin = PY25Q64_ERASE_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  HAL_GPIO_Init(PY25Q64_ERASE_GPIO_Port, &GPIO_InitStruct);
+
   /*Configure GPIO pins : LCD_CS_Pin LED_GREEN_Pin LED_YELLOW_Pin LED_RED_Pin
                            LCD_DC_Pin TP_CS_Pin */
   GPIO_InitStruct.Pin = LCD_CS_Pin|LED_GREEN_Pin|LED_YELLOW_Pin|LED_RED_Pin
