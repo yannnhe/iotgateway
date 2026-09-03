@@ -14,10 +14,6 @@ build.ninja
 .ninja_log
 Testing/
 
-# Custom files
-example/
-lvgl/
-
 # Firmware build artifacts
 *.elf
 *.map

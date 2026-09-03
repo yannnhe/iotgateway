@@ -32,6 +32,8 @@
 #define FLASH_LOG_MAGIC                    0x474F4C49UL // 日志记录魔数
 #define FLASH_LOG_RECORD_SIZE              32U          // 每条日志记录固定 32 字节
 #define FLASH_LOG_SLOT_COUNT               (FLASH_LOG_REGION_SIZE / FLASH_LOG_RECORD_SIZE) // 1 MiB 日志区总共可容纳的记录数
+#define FLASH_LOG_SECTOR_SIZE              4096U        // 每个 Flash 扇区大小，用于存储多个日志记录
+#define FLASH_LOG_SLOTS_PER_SECTOR         (FLASH_LOG_SECTOR_SIZE / FLASH_LOG_RECORD_SIZE) // 每个 Flash 扇区可容纳的日志记录数
 #define FLASH_LOG_CACHE_LENGTH             11U
 
 typedef struct __attribute__((packed)) // 禁止编译器插入额外对齐字节
@@ -157,8 +159,10 @@ static bool Flash_HasUnackedRecords(void);
 static void Flash_UpdateDiagnosticBacklog(void);
 static void Flash_AppendOverwriteLog(uint32_t overwritten_record_id);
 static uint16_t Flash_LogRecordCrc(const FlashLogRecord_t *record);
+static bool Flash_IsErasedLogSlot(const FlashLogRecord_t *record);
 static bool Flash_IsValidLog(const FlashLogRecord_t *record);
 static void Flash_LogCacheInsert(FlashLogEventType_t type, uint32_t tick, uint32_t argument);
+static void Flash_LogCacheRestore(FlashLogEventType_t type, uint32_t tick, uint32_t argument);
 static void Flash_LogScan(void);
 static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument);
 static bool Flash_ReplayStep(void);
@@ -834,6 +838,19 @@ static uint16_t Flash_LogRecordCrc(const FlashLogRecord_t *record)
     return Flash_Crc16Ccitt(data, sizeof(data));
 }
 
+// 检查日志槽位是否全为 0xFF，表示该槽位从未使用或所在扇区刚擦除
+static bool Flash_IsErasedLogSlot(const FlashLogRecord_t *record)
+{
+    const uint8_t *bytes = (const uint8_t *)record;
+    uint32_t index;
+
+    for (index = 0U; index < sizeof(*record); index++)
+    {
+        if (bytes[index] != FLASH_OUTBOX_STATE_ERASED) return false;
+    }
+    return true;
+}
+
 // 检查日志记录是否有效
 static bool Flash_IsValidLog(const FlashLogRecord_t *record)
 {
@@ -858,43 +875,74 @@ static void Flash_LogCacheInsert(FlashLogEventType_t type, uint32_t tick, uint32
     taskEXIT_CRITICAL();
 }
 
-// STM32 启动时扫描 Flash 日志区，恢复日志写入位置和最近 10 条 RAM 缓存
+// 将一条日志恢复到 RAM 的“最近 11 条”缓存，按最新在前维护顺序
+static void Flash_LogCacheRestore(FlashLogEventType_t type, uint32_t tick, uint32_t argument)
+{
+    if (s_log_cache_count >= FLASH_LOG_CACHE_LENGTH) return;
+
+    s_log_cache[s_log_cache_count].type = type;
+    s_log_cache[s_log_cache_count].tick = tick;
+    s_log_cache[s_log_cache_count].argument = argument;
+    s_log_cache_count++;
+}
+
 static void Flash_LogScan(void)
 {
     FlashLogRecord_t record;
     uint32_t slot;
+    uint32_t newest_slot;
+    bool found_erased_slot = false;
 
+    // 顺序扫描 32768 个 32 B 日志槽位，寻找第一个“整条记录均为 0xFF”的槽位
     for (slot = 0U; slot < FLASH_LOG_SLOT_COUNT; slot++)
     {
         SPI_FLASH_BufferRead((uint8_t *)&record,
                              FLASH_LOG_REGION_START + slot * FLASH_LOG_RECORD_SIZE,
                              sizeof(record));
-        if (record.state == FLASH_OUTBOX_STATE_ERASED)
+        if (Flash_IsErasedLogSlot(&record))
         {
             s_next_log_slot = slot;
-            return;
-        }
-        if (Flash_IsValidLog(&record))
-        {
-            Flash_LogCacheInsert((FlashLogEventType_t)record.event_type,
-                                 record.tick, record.record_id);
+            found_erased_slot = true;
+            break;
         }
     }
-    s_next_log_slot = FLASH_LOG_SLOT_COUNT;
+
+    // 如果没有找到未使用的槽位，说明整个 1 MiB 都已写满，将写入头设为槽位 0
+    if (!found_erased_slot) s_next_log_slot = 0U;
+
+    // 从“写指针前一个槽位”开始反向扫描，寻找所有有效日志记录，最多扫描 11 个槽位
+    newest_slot = (s_next_log_slot + FLASH_LOG_SLOT_COUNT - 1U) % FLASH_LOG_SLOT_COUNT;
+    for (slot = 0U; (slot < FLASH_LOG_SLOT_COUNT) && (s_log_cache_count < FLASH_LOG_CACHE_LENGTH); slot++)
+    {
+        SPI_FLASH_BufferRead((uint8_t *)&record,
+                             FLASH_LOG_REGION_START + newest_slot * FLASH_LOG_RECORD_SIZE,
+                             sizeof(record));
+        if (Flash_IsValidLog(&record))
+        {
+            Flash_LogCacheRestore((FlashLogEventType_t)record.event_type, record.tick, record.record_id); // 恢复有效日志记录到缓存
+        }
+        newest_slot = (newest_slot + FLASH_LOG_SLOT_COUNT - 1U) % FLASH_LOG_SLOT_COUNT;
+    }
 }
 
-// 向日志区追加事件
+// 向日志区追加一条日志记录，掉电安全
 static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument)
 {
     FlashLogRecord_t record;
     uint8_t committed_state = FLASH_OUTBOX_STATE_COMMITTED;
     uint32_t address;
 
-    // 如果日志区已满，则擦除日志区的第一个 4 KiB 扇区，重新从 0 写入
-    if (s_next_log_slot >= FLASH_LOG_SLOT_COUNT)
+    // 首先将写指针规范到环形范围内，并回读目标槽位
+    s_next_log_slot %= FLASH_LOG_SLOT_COUNT;
+    address = FLASH_LOG_REGION_START + s_next_log_slot * FLASH_LOG_RECORD_SIZE;
+    SPI_FLASH_BufferRead((uint8_t *)&record, address, sizeof(record));
+
+    // 若目标槽位已不是擦除态，表示环形写指针已经追上最旧日志所在扇区
+    if (!Flash_IsErasedLogSlot(&record))
     {
-        SPI_FLASH_SectorErase(FLASH_LOG_REGION_START);
-        s_next_log_slot = 0U;
+        s_next_log_slot = (s_next_log_slot / FLASH_LOG_SLOTS_PER_SECTOR) * FLASH_LOG_SLOTS_PER_SECTOR;
+        SPI_FLASH_SectorErase(FLASH_LOG_REGION_START + s_next_log_slot * FLASH_LOG_RECORD_SIZE);
+        address = FLASH_LOG_REGION_START + s_next_log_slot * FLASH_LOG_RECORD_SIZE;
     }
 
     memset(&record, 0xFF, sizeof(record));
@@ -904,8 +952,6 @@ static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument)
     record.tick = HAL_GetTick();
     record.record_id = argument;
     record.crc16 = Flash_LogRecordCrc(&record);
-    address = FLASH_LOG_REGION_START + s_next_log_slot * FLASH_LOG_RECORD_SIZE;
-
     // 断电保护：先写入内容，再写入状态字节
     SPI_FLASH_BufferWrite((const uint8_t *)&record, address, sizeof(record));
     SPI_FLASH_PageWrite(&committed_state, address + 5U, 1U);
@@ -915,8 +961,9 @@ static void Flash_AppendLog(FlashLogEventType_t type, uint32_t argument)
     if (Flash_IsValidLog(&record))
     {
         Flash_LogCacheInsert(type, record.tick, argument);
-        s_next_log_slot++;
     }
+    // 更新写指针，指向下一个槽位
+    s_next_log_slot = (s_next_log_slot + 1U) % FLASH_LOG_SLOT_COUNT;
 }
 
 // 当 STM32 ↔ ESP32 串口链路已在线时，分片找出一条“已提交但尚未云确认”的旧记录，再次交给 ESPLink 发送

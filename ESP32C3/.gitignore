@@ -29,8 +29,14 @@ build/
 *.elf
 *.map
 flasher_args.json # Generated in build directory
-sdkconfig.old
-sdkconfig
+/sdkconfig
+/sdkconfig.old
+/sdkconfig.rename
+/sdkconfig.backup
+/sdkconfig.local
+/sdkconfig.local.*
+/size-components.html
+/project_description.json
 
 # ESP-IDF dependencies
 # For older versions or manual component management
@@ -40,6 +46,7 @@ sdkconfig
 managed_components/
 # If ESP-IDF tools are installed/referenced locally to the project
 .espressif/
+/.idf/
 
 # CMake generated files
 CMakeCache.txt
@@ -76,3 +83,12 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
+
+# Private provisioning material. Keep sdkconfig.defaults generic if committed.
+/secrets/
+/credentials/
+/wifi_credentials.h
+/mqtt_credentials.h
+*.key
+*.p12
+*.pfx
