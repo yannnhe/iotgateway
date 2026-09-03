@@ -7,6 +7,7 @@
 #include "queue.h"
 #include "spi_flash.h"
 #include "task.h"
+#include "watchdog_supervisor.h"
 
 // Outbox 记录相关
 #define FLASH_OUTBOX_MAGIC                 0x424F5849UL // 记录魔数，用于识别有效 Outbox 记录
@@ -296,6 +297,7 @@ void Flash_OutboxTask(void *argument)
     (void)argument;
     for (;;)
     {
+        Watchdog_ReportProgress(WATCHDOG_TASK_FLASH); // 报告任务进度，防止看门狗超时
         Flash_UpdateDiagnosticBacklog();
 
         /*
@@ -571,6 +573,12 @@ static bool Flash_FindFreeSlot(uint32_t *slot)
         
         if (!Flash_ReadRecord(candidate, &record)) return false;
 
+        // 每扫描 16 个槽位，报告一次任务进度，防止看门狗超时
+        if ((index % FLASH_OUTBOX_SCAN_SLOTS_PER_STEP) == 0U)
+        {
+            Watchdog_ReportProgress(WATCHDOG_TASK_FLASH);
+        }
+
         if (Flash_IsErased(&record))
         {
             *slot = candidate;
@@ -606,6 +614,12 @@ static bool Flash_ReclaimSector(uint32_t *slot)
         for (index = 0U; index < FLASH_OUTBOX_SLOTS_PER_SECTOR; index++)
         {
             candidate_slot = sector * FLASH_OUTBOX_SLOTS_PER_SECTOR + index;
+
+            // 每扫描 16 个槽位，报告一次任务进度，防止看门狗超时
+            if ((index % FLASH_OUTBOX_SCAN_SLOTS_PER_STEP) == 0U)
+            {
+                Watchdog_ReportProgress(WATCHDOG_TASK_FLASH);
+            }
 
             if (!Flash_ReadRecord(candidate_slot, &record)) return false; // 读取记录失败立即返回
 

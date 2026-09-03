@@ -37,12 +37,18 @@ add_executable(${CMAKE_PROJECT_NAME})
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
 
+# Critical task modules report health through this shared supervisory API.
+target_include_directories(stm32cubemx INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Watchdog/include
+)
+
 # Add application modules
 add_subdirectory(ESPlink)
 add_subdirectory(Flash)
 add_subdirectory(Diagnostics)
 add_subdirectory(Modbus)
 add_subdirectory(UI)
+add_subdirectory(Watchdog)
 
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -73,6 +79,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     modbus
     ui
     diagnostics
+    watchdog_supervisor
 
     # Add user defined libraries
 )

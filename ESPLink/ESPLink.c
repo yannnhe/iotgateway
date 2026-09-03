@@ -8,6 +8,7 @@
 #include "semphr.h"
 #include "task.h"
 #include "usart.h"
+#include "watchdog_supervisor.h"
 
 #define ESP_LINK_ROLE_STM32                 0x01U           // STM32 角色
 #define ESP_LINK_CAP_COBS                   (1UL << 0)      // COBS 编码能力
@@ -145,6 +146,8 @@ void ESPLink_Task(void *argument)
             s_pending.retry_pending = false;
             s_pending.waiting_ack = ESPLink_SendSensor(&s_pending.record);
         }
+
+        Watchdog_ReportProgress(WATCHDOG_TASK_ESP_LINK); // 报告任务进度，防止看门狗超时
     }
 }
 

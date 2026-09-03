@@ -8,6 +8,7 @@
 #include "ESPLink.h"
 #include "task.h"
 #include "usart.h"
+#include "watchdog_supervisor.h"
 
 #define MODBUS_FUNCTION_READ_HOLDING_REGISTERS   0x03U
 #define MODBUS_RESPONSE_TIMEOUT_MS               100U
@@ -152,6 +153,7 @@ void Modbus(void *argument)
         s_latest_data_available = true;
         taskEXIT_CRITICAL();
 
+        Watchdog_ReportProgress(WATCHDOG_TASK_MODBUS); // 报告任务进度，防止看门狗超时
         vTaskDelay(pdMS_TO_TICKS(MODBUS_POLL_INTERVAL_MS));
     }
 }
